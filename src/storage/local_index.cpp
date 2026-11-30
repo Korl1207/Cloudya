@@ -182,7 +182,25 @@ ValueResult<ScanReport> LocalIndex::scan(const QUuid &folderId) {
     if (!QFileInfo(root).isDir() || redirected(QFileInfo(root))) { result.result = failure("FOLDER", "Root is unavailable or redirected"); return result; }
     ScanReport report;
     QSet<QString> seen;
+    // Find every participant in a case collision before writing any version.
     QHash<QString, QString> folded;
+    QSet<QString> collisions;
+    QStringList inspect{QString()};
+    while (!inspect.isEmpty()) {
+        const auto prefix = inspect.takeLast();
+        const QDir dir(QDir(root).filePath(prefix));
+        for (const auto &info : dir.entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot)) {
+            const auto path = prefix.isEmpty() ? info.fileName() : prefix + '/' + info.fileName();
+            if (info.fileName().compare(".cloudya", Qt::CaseInsensitive) == 0 ||
+                !validateRelativePath(path).ok() || redirected(info)) continue;
+            const auto key = path.toCaseFolded();
+            if (folded.contains(key) && folded.value(key) != path) {
+                collisions.insert(folded.value(key));
+                collisions.insert(path);
+            } else folded.insert(key, path);
+            if (info.isDir()) inspect.append(path);
+        }
+    }
     QStringList directories{QString()};
     while (!directories.isEmpty()) {
         const auto prefix = directories.takeLast();
@@ -197,12 +215,10 @@ ValueResult<ScanReport> LocalIndex::scan(const QUuid &folderId) {
             if (target.isEmpty() || !target.startsWith(root + '/')) {
                 report.issues.append({path, "REDIRECTED_PATH", "Path escapes the shared root"}); continue;
             }
-            const auto foldedPath = path.toCaseFolded();
-            if (folded.contains(foldedPath) && folded.value(foldedPath) != path) {
-                report.issues.append({path, "CASE_COLLISION", "Name collides with " + folded.value(foldedPath)});
+            if (collisions.contains(path)) {
+                report.issues.append({path, "CASE_COLLISION", "Name collides with another path when case is ignored"});
                 continue;
             }
-            folded.insert(foldedPath, path);
             if (info.isDir()) { directories.append(path); continue; }
             if (!info.isFile()) { report.issues.append({path, "INVALID_PATH", "Not a regular file"}); continue; }
             QFile file(info.filePath());
@@ -280,12 +296,46 @@ ValueResult<QVector<FileVersion>> LocalIndex::versions(const QUuid &folderId) co
     return result;
 }
 
+ValueResult<SyncPreparation> LocalIndex::prepareForSync(const QUuid &folderId) {
+    ValueResult<SyncPreparation> result;
+    const auto scanned = scan(folderId);
+    if (!scanned.ok()) { result.result = scanned.result; return result; }
+    const auto entries = versions(folderId);
+    if (!entries.ok()) { result.result = entries.result; return result; }
+    result.value = SyncPreparation{*scanned.value, *entries.value};
+    return result;
+}
+
 OperationResult LocalIndex::recordAccepted(const FileVersion &version) {
-    if (!opened_ || version.versionId.isNull() || version.folderId.isNull() || version.sha256.size() != 32)
+    if (!opened_ || version.versionId.isNull() || version.folderId.isNull() ||
+        version.sha256.size() != 32 || version.availability != ContentAvailability::Available)
         return failure("VERSION", "Invalid accepted version");
     const auto valid = validateRelativePath(version.relativePath);
     if (!valid.ok()) return valid;
     auto db = QSqlDatabase::database(connectionName_);
+    QSqlQuery folder(db);
+    folder.prepare("SELECT root FROM folders WHERE folder_id=?");
+    folder.addBindValue(version.folderId.toString(QUuid::WithoutBraces));
+    if (!folder.exec()) return failure("DATABASE", folder.lastError().text());
+    if (!folder.next()) return failure("FOLDER", "Folder is not bound");
+    const auto root = folder.value(0).toString();
+    const auto name = QDir(root).filePath(version.relativePath);
+    QFileInfo info(name);
+    if (!info.isFile() || redirected(info) || !info.canonicalFilePath().startsWith(root + '/'))
+        return failure("CONTENT_UNAVAILABLE", "Accepted file is unavailable or redirected");
+    QFile file(name);
+    if (!file.open(QIODevice::ReadOnly)) return failure("CONTENT_UNAVAILABLE", file.errorString());
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    quint64 size = 0;
+    while (!file.atEnd()) {
+        const auto block = file.read(1024 * 1024);
+        if (block.isEmpty() && file.error() != QFileDevice::NoError)
+            return failure("CONTENT_UNAVAILABLE", file.errorString());
+        size += quint64(block.size());
+        hash.addData(block);
+    }
+    if (size != version.size || hash.result() != version.sha256)
+        return failure("VERSION_MISMATCH", "Accepted file differs from its declared size or SHA-256");
     if (!db.transaction()) return failure("DATABASE", db.lastError().text());
     auto saved = saveVersion(db, version);
     if (!saved.ok()) { db.rollback(); return saved; }

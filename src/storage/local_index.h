@@ -17,6 +17,11 @@ struct ScanReport {
     int changed = 0;
 };
 
+struct SyncPreparation {
+    ScanReport scan;
+    QVector<FileVersion> entries;
+};
+
 struct StoredFolder {
     QUuid folderId;
     QString absoluteRoot;
@@ -35,6 +40,8 @@ public:
     OperationResult bindFolder(const QUuid &folderId, const QString &absoluteRoot);
     ValueResult<QVector<StoredFolder>> folders() const;
     ValueResult<ScanReport> scan(const QUuid &folderId);
+    // Entry point for a manual sync: refresh disk state before exposing metadata.
+    ValueResult<SyncPreparation> prepareForSync(const QUuid &folderId);
     ValueResult<QVector<FileVersion>> versions(const QUuid &folderId) const;
     // Receiver calls this only after atomically publishing and verifying bytes.
     OperationResult recordAccepted(const FileVersion &version);

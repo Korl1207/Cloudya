@@ -119,6 +119,9 @@ private slots:
         accepted.sha256 = QCryptographicHash::hash("remote", QCryptographicHash::Sha256);
         accepted.vector.insert(QUuid::createUuid(), 4);
         accepted.availability = ContentAvailability::Available;
+        FileVersion wrong = accepted;
+        wrong.sha256 = QByteArray(32, 'x');
+        QVERIFY(!index.recordAccepted(wrong).ok());
         QVERIFY(index.recordAccepted(accepted).ok());
         QCOMPARE(index.scan(folder).value->changed, 0);
         QCOMPARE(index.versions(folder).value->first().versionId, accepted.versionId);
@@ -145,6 +148,62 @@ private slots:
         put(root + "/file", "content");
         QCOMPARE(index.scan(folder).value->changed, 0);
         QCOMPARE(index.versions(folder).value->first().versionId, original.versionId);
+    }
+
+    void prepareForSyncRefreshesIndex() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        QVERIFY(QDir().mkpath(root));
+        LocalIndex index(temp.filePath("profile"));
+        QVERIFY(index.open().ok());
+        const auto folder = QUuid::createUuid();
+        QVERIFY(index.bindFolder(folder, root).ok());
+        const auto empty = index.prepareForSync(folder);
+        QVERIFY(empty.ok());
+        QVERIFY(empty.value->entries.isEmpty());
+        put(root + "/new", "first");
+        const auto created = index.prepareForSync(folder);
+        QVERIFY(created.ok());
+        QCOMPARE(created.value->scan.changed, 1);
+        QCOMPARE(created.value->entries.size(), 1);
+        const auto id = created.value->entries.first().versionId;
+        put(root + "/new", "second");
+        const auto edited = index.prepareForSync(folder);
+        QVERIFY(edited.ok());
+        QCOMPARE(edited.value->scan.changed, 1);
+        QVERIFY(edited.value->entries.first().versionId != id);
+        QCOMPARE(index.prepareForSync(folder).value->scan.changed, 0);
+    }
+
+    void profileMustStayOutsideSharedRoot() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        QVERIFY(QDir().mkpath(root));
+        LocalIndex inside(root + "/profile");
+        QVERIFY(inside.open().ok());
+        QVERIFY(!inside.bindFolder(QUuid::createUuid(), root).ok());
+    }
+
+    void caseCollisionRejectsBothPaths() {
+#ifndef Q_OS_WIN
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        QVERIFY(QDir().mkpath(root));
+        put(root + "/Name", "one");
+        put(root + "/name", "two");
+        LocalIndex index(temp.filePath("profile"));
+        QVERIFY(index.open().ok());
+        const auto folder = QUuid::createUuid();
+        QVERIFY(index.bindFolder(folder, root).ok());
+        const auto scan = index.scan(folder);
+        QVERIFY(scan.ok());
+        QCOMPARE(scan.value->issues.size(), 2);
+        QCOMPARE(scan.value->changed, 0);
+        QVERIFY(index.versions(folder).value->isEmpty());
+#endif
     }
 };
 
