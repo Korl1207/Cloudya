@@ -66,14 +66,18 @@ private slots:
         const auto root = temp.filePath("shared");
         QVERIFY(QDir().mkpath(root + "/nested"));
         put(root + "/nested/valid.txt", "ok");
+#ifndef Q_OS_WIN
         put(root + "/CON.txt", "bad");
         put(root + "/trailing.", "bad");
+#endif
         QVERIFY(QDir().mkpath(root + "/.cloudya"));
         put(root + "/.cloudya/hidden", "secret");
         QVERIFY(!LocalIndex::validateRelativePath("../escape").ok());
         QVERIFY(!LocalIndex::validateRelativePath("a\\b").ok());
         QVERIFY(!LocalIndex::validateRelativePath("a//b").ok());
         QVERIFY(!LocalIndex::validateRelativePath(".cloudya/file").ok());
+        QVERIFY(!LocalIndex::validateRelativePath("CON.txt").ok());
+        QVERIFY(!LocalIndex::validateRelativePath("trailing.").ok());
 #ifndef Q_OS_WIN
         QVERIFY(QFile::link(root + "/nested/valid.txt", root + "/link.txt"));
 #endif
@@ -83,7 +87,14 @@ private slots:
         QVERIFY(index.bindFolder(folder, root).ok());
         const auto scan = index.scan(folder);
         QVERIFY(scan.ok());
-        QVERIFY(scan.value->issues.size() >= 2);
+#ifndef Q_OS_WIN
+        QVERIFY(scan.value->issues.size() >= 3);
+        QSet<QString> problemPaths;
+        for (const auto &issue : scan.value->issues) problemPaths.insert(issue.relativePath);
+        QVERIFY(problemPaths.contains("CON.txt"));
+        QVERIFY(problemPaths.contains("trailing."));
+        QVERIFY(problemPaths.contains("link.txt"));
+#endif
         QCOMPARE(scan.value->changed, 1);
         const auto entries = index.versions(folder);
         QCOMPARE(entries.value->size(), 1);
@@ -114,6 +125,26 @@ private slots:
         put(root + "/received", "local");
         QCOMPARE(index.scan(folder).value->changed, 1);
         QCOMPARE(index.versions(folder).value->first().vector.value(index.deviceId()), quint64(1));
+    }
+
+    void missingFileIsUnavailableAndCanReturn() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        QVERIFY(QDir().mkpath(root));
+        put(root + "/file", "content");
+        LocalIndex index(temp.filePath("profile"));
+        QVERIFY(index.open().ok());
+        const auto folder = QUuid::createUuid();
+        QVERIFY(index.bindFolder(folder, root).ok());
+        QCOMPARE(index.scan(folder).value->changed, 1);
+        const auto original = index.versions(folder).value->first();
+        QVERIFY(QFile::remove(root + "/file"));
+        QCOMPARE(index.scan(folder).value->changed, 0);
+        QCOMPARE(index.versions(folder).value->first().availability, ContentAvailability::Missing);
+        put(root + "/file", "content");
+        QCOMPARE(index.scan(folder).value->changed, 0);
+        QCOMPARE(index.versions(folder).value->first().versionId, original.versionId);
     }
 };
 

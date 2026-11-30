@@ -147,7 +147,7 @@ OperationResult LocalIndex::bindFolder(const QUuid &folderId, const QString &abs
     if (!root.isAbsolute() || !root.isDir() || redirected(root)) return failure("FOLDER", "Root must be a real directory");
     const auto canonical = root.canonicalFilePath();
     const auto profile = QFileInfo(profileDirectory_).canonicalFilePath();
-    if (canonical == profile || canonical.startsWith(profile + QDir::separator()) || profile.startsWith(canonical + QDir::separator()))
+    if (canonical == profile || canonical.startsWith(profile + '/') || profile.startsWith(canonical + '/'))
         return failure("FOLDER", "Profile and shared root must be separate");
     auto db = QSqlDatabase::database(connectionName_);
     QSqlQuery q(db);
@@ -193,6 +193,10 @@ ValueResult<ScanReport> LocalIndex::scan(const QUuid &folderId) {
             const auto valid = validateRelativePath(path);
             if (!valid.ok()) { report.issues.append({path, valid.code, valid.message}); continue; }
             if (redirected(info)) { report.issues.append({path, "REDIRECTED_PATH", "Symbolic link or reparse point"}); continue; }
+            const auto target = info.canonicalFilePath();
+            if (target.isEmpty() || !target.startsWith(root + '/')) {
+                report.issues.append({path, "REDIRECTED_PATH", "Path escapes the shared root"}); continue;
+            }
             const auto foldedPath = path.toCaseFolded();
             if (folded.contains(foldedPath) && folded.value(foldedPath) != path) {
                 report.issues.append({path, "CASE_COLLISION", "Name collides with " + folded.value(foldedPath)});

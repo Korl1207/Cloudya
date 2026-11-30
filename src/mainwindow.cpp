@@ -40,8 +40,8 @@ MainWindow::MainWindow(QString profileDirectory, QWidget* parent)
       const auto folders = index.folders();
       if (!folders.ok()) status_->setText(folders.result.message);
       else if (!folders.value->isEmpty()) {
-          folderId_ = folders.value->first().folderId;
-          root_ = folders.value->first().absoluteRoot;
+          folderId_ = folders.value->last().folderId;
+          root_ = folders.value->last().absoluteRoot;
           rootLabel->setText(root_);
       }
   }
