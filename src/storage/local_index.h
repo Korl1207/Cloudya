@@ -1,0 +1,50 @@
+#pragma once
+
+#include "core/contracts.h"
+
+#include <QStringList>
+
+namespace cloudya {
+
+struct PathIssue {
+    QString relativePath;
+    QString code;
+    QString message;
+};
+
+struct ScanReport {
+    QVector<PathIssue> issues;
+    int changed = 0;
+};
+
+struct StoredFolder {
+    QUuid folderId;
+    QString absoluteRoot;
+};
+
+// Own one SQLite connection. Create and use an instance on the same thread.
+class LocalIndex {
+public:
+    explicit LocalIndex(QString profileDirectory);
+    ~LocalIndex();
+    LocalIndex(const LocalIndex &) = delete;
+    LocalIndex &operator=(const LocalIndex &) = delete;
+
+    OperationResult open();
+    QUuid deviceId() const { return deviceId_; }
+    OperationResult bindFolder(const QUuid &folderId, const QString &absoluteRoot);
+    ValueResult<QVector<StoredFolder>> folders() const;
+    ValueResult<ScanReport> scan(const QUuid &folderId);
+    ValueResult<QVector<FileVersion>> versions(const QUuid &folderId) const;
+    // Receiver calls this only after atomically publishing and verifying bytes.
+    OperationResult recordAccepted(const FileVersion &version);
+    static OperationResult validateRelativePath(const QString &path);
+
+private:
+    QString profileDirectory_;
+    QString connectionName_;
+    QUuid deviceId_;
+    bool opened_ = false;
+};
+
+} // namespace cloudya

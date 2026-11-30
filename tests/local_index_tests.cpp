@@ -1,0 +1,121 @@
+#include "storage/local_index.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+#include <QtTest>
+
+using namespace cloudya;
+
+static void put(const QString &path, const QByteArray &data) {
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    QCOMPARE(file.write(data), qint64(data.size()));
+}
+
+class LocalIndexTests : public QObject {
+    Q_OBJECT
+private slots:
+    void createEditRestartAndProfiles() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        QVERIFY(QDir().mkpath(root));
+        const auto folder = QUuid::createUuid();
+        QUuid device, firstVersion;
+        put(root + "/a.txt", "one");
+        {
+            LocalIndex index(temp.filePath("profile-a"));
+            QVERIFY(index.open().ok());
+            QVERIFY(index.bindFolder(folder, root).ok());
+            device = index.deviceId();
+            auto scan = index.scan(folder);
+            QVERIFY(scan.ok());
+            QCOMPARE(scan.value->changed, 1);
+            auto versions = index.versions(folder);
+            QVERIFY(versions.ok());
+            QCOMPARE(versions.value->size(), 1);
+            firstVersion = versions.value->first().versionId;
+            QCOMPARE(versions.value->first().vector.value(device), quint64(1));
+            QCOMPARE(versions.value->first().sha256, QCryptographicHash::hash("one", QCryptographicHash::Sha256));
+            QCOMPARE(index.scan(folder).value->changed, 0);
+            put(root + "/a.txt", "two");
+            QCOMPARE(index.scan(folder).value->changed, 1);
+            versions = index.versions(folder);
+            QVERIFY(versions.value->first().versionId != firstVersion);
+            QCOMPARE(versions.value->first().vector.value(device), quint64(2));
+        }
+        {
+            LocalIndex index(temp.filePath("profile-a"));
+            QVERIFY(index.open().ok());
+            QCOMPARE(index.deviceId(), device);
+            QCOMPARE(index.scan(folder).value->changed, 0);
+            QCOMPARE(index.versions(folder).value->first().vector.value(device), quint64(2));
+        }
+        LocalIndex other(temp.filePath("profile-b"));
+        QVERIFY(other.open().ok());
+        QVERIFY(other.deviceId() != device);
+        QVERIFY(other.bindFolder(folder, root).ok());
+        QCOMPARE(other.scan(folder).value->changed, 1);
+    }
+
+    void pathsAndPerFileErrors() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        QVERIFY(QDir().mkpath(root + "/nested"));
+        put(root + "/nested/valid.txt", "ok");
+        put(root + "/CON.txt", "bad");
+        put(root + "/trailing.", "bad");
+        QVERIFY(QDir().mkpath(root + "/.cloudya"));
+        put(root + "/.cloudya/hidden", "secret");
+        QVERIFY(!LocalIndex::validateRelativePath("../escape").ok());
+        QVERIFY(!LocalIndex::validateRelativePath("a\\b").ok());
+        QVERIFY(!LocalIndex::validateRelativePath("a//b").ok());
+        QVERIFY(!LocalIndex::validateRelativePath(".cloudya/file").ok());
+#ifndef Q_OS_WIN
+        QVERIFY(QFile::link(root + "/nested/valid.txt", root + "/link.txt"));
+#endif
+        const auto folder = QUuid::createUuid();
+        LocalIndex index(temp.filePath("profile"));
+        QVERIFY(index.open().ok());
+        QVERIFY(index.bindFolder(folder, root).ok());
+        const auto scan = index.scan(folder);
+        QVERIFY(scan.ok());
+        QVERIFY(scan.value->issues.size() >= 2);
+        QCOMPARE(scan.value->changed, 1);
+        const auto entries = index.versions(folder);
+        QCOMPARE(entries.value->size(), 1);
+        QCOMPARE(entries.value->first().relativePath, QString("nested/valid.txt"));
+    }
+
+    void acceptedVersionDoesNotIncrement() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        QVERIFY(QDir().mkpath(root));
+        put(root + "/received", "remote");
+        LocalIndex index(temp.filePath("profile"));
+        QVERIFY(index.open().ok());
+        const auto folder = QUuid::createUuid();
+        QVERIFY(index.bindFolder(folder, root).ok());
+        FileVersion accepted;
+        accepted.folderId = folder;
+        accepted.versionId = QUuid::createUuid();
+        accepted.relativePath = "received";
+        accepted.size = 6;
+        accepted.sha256 = QCryptographicHash::hash("remote", QCryptographicHash::Sha256);
+        accepted.vector.insert(QUuid::createUuid(), 4);
+        accepted.availability = ContentAvailability::Available;
+        QVERIFY(index.recordAccepted(accepted).ok());
+        QCOMPARE(index.scan(folder).value->changed, 0);
+        QCOMPARE(index.versions(folder).value->first().versionId, accepted.versionId);
+        put(root + "/received", "local");
+        QCOMPARE(index.scan(folder).value->changed, 1);
+        QCOMPARE(index.versions(folder).value->first().vector.value(index.deviceId()), quint64(1));
+    }
+};
+
+QTEST_MAIN(LocalIndexTests)
+#include "local_index_tests.moc"
