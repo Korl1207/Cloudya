@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network Sql)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network Sql Concurrent)
 
 add_library(cloud_contracts STATIC
     src/network/frame.cpp
@@ -28,7 +28,7 @@ add_executable(cloud_client
     src/mainwindow.h
 )
 
-target_link_libraries(cloud_client PRIVATE Qt6::Widgets cloud_contracts)
+target_link_libraries(cloud_client PRIVATE Qt6::Widgets Qt6::Concurrent cloud_contracts)
 
 include(CTest)
 if(BUILD_TESTING)
