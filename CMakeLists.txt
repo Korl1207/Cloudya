@@ -12,6 +12,8 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets Network Sql)
 add_library(cloud_contracts STATIC
     src/network/frame.cpp
     src/network/frame.h
+    src/network/tcp_transport.cpp
+    src/network/tcp_transport.h
     src/core/types.h
     src/core/contracts.h
 )
@@ -32,4 +34,7 @@ if(BUILD_TESTING)
     add_executable(frame_tests tests/frame_tests.cpp)
     target_link_libraries(frame_tests PRIVATE cloud_contracts Qt6::Test)
     add_test(NAME frame_tests COMMAND frame_tests)
+    add_executable(tcp_transport_tests tests/tcp_transport_tests.cpp)
+    target_link_libraries(tcp_transport_tests PRIVATE cloud_contracts Qt6::Test)
+    add_test(NAME tcp_transport_tests COMMAND tcp_transport_tests)
 endif()
