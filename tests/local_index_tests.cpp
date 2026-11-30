@@ -205,6 +205,29 @@ private slots:
         QVERIFY(index.versions(folder).value->isEmpty());
 #endif
     }
+
+    void acceptedVersionRejectsRedirectedParent() {
+#ifndef Q_OS_WIN
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        QVERIFY(QDir().mkpath(root + "/real"));
+        put(root + "/real/file", "data");
+        QVERIFY(QFile::link(root + "/real", root + "/alias"));
+        LocalIndex index(temp.filePath("profile"));
+        QVERIFY(index.open().ok());
+        const auto folder = QUuid::createUuid();
+        QVERIFY(index.bindFolder(folder, root).ok());
+        FileVersion version;
+        version.versionId = QUuid::createUuid();
+        version.folderId = folder;
+        version.relativePath = "alias/file";
+        version.size = 4;
+        version.sha256 = QCryptographicHash::hash("data", QCryptographicHash::Sha256);
+        version.availability = ContentAvailability::Available;
+        QCOMPARE(index.recordAccepted(version).code, QString("REDIRECTED_PATH"));
+#endif
+    }
 };
 
 QTEST_MAIN(LocalIndexTests)

@@ -319,6 +319,13 @@ OperationResult LocalIndex::recordAccepted(const FileVersion &version) {
     if (!folder.exec()) return failure("DATABASE", folder.lastError().text());
     if (!folder.next()) return failure("FOLDER", "Folder is not bound");
     const auto root = folder.value(0).toString();
+    QString current = root;
+    for (const auto &part : version.relativePath.split('/')) {
+        current = QDir(current).filePath(part);
+        const QFileInfo component(current);
+        if (redirected(component))
+            return failure("REDIRECTED_PATH", "Accepted path contains a symbolic link or reparse point");
+    }
     const auto name = QDir(root).filePath(version.relativePath);
     QFileInfo info(name);
     if (!info.isFile() || redirected(info) || !info.canonicalFilePath().startsWith(root + '/'))
