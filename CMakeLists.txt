@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network Sql)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network Sql Concurrent)
 
 add_library(cloud_contracts STATIC
     src/network/frame.cpp
@@ -16,6 +16,8 @@ add_library(cloud_contracts STATIC
     src/network/tcp_transport.h
     src/core/types.h
     src/core/contracts.h
+    src/storage/local_index.cpp
+    src/storage/local_index.h
 )
 target_link_libraries(cloud_contracts PUBLIC Qt6::Network Qt6::Sql)
 target_include_directories(cloud_contracts PUBLIC src)
@@ -26,7 +28,7 @@ add_executable(cloud_client
     src/mainwindow.h
 )
 
-target_link_libraries(cloud_client PRIVATE Qt6::Widgets cloud_contracts)
+target_link_libraries(cloud_client PRIVATE Qt6::Widgets Qt6::Concurrent cloud_contracts)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -37,4 +39,7 @@ if(BUILD_TESTING)
     add_executable(tcp_transport_tests tests/tcp_transport_tests.cpp)
     target_link_libraries(tcp_transport_tests PRIVATE cloud_contracts Qt6::Test)
     add_test(NAME tcp_transport_tests COMMAND tcp_transport_tests)
+    add_executable(local_index_tests tests/local_index_tests.cpp)
+    target_link_libraries(local_index_tests PRIVATE cloud_contracts Qt6::Test)
+    add_test(NAME local_index_tests COMMAND local_index_tests)
 endif()
