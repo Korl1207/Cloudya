@@ -25,22 +25,22 @@ struct ScanOutcome {
 };
 
 QString windowStyle(bool dark) {
-  const QString background = dark ? "#0c1421" : "#f4f7fa";
-  const QString sidebar = dark ? "#111d2c" : "#eaf1f5";
-  const QString card = dark ? "#172639" : "#ffffff";
-  const QString border = dark ? "#2a4055" : "#d9e3ea";
-  const QString text = dark ? "#eef5f8" : "#193040";
-  const QString muted = dark ? "#a4b7c5" : "#647b8a";
-  const QString accent = dark ? "#63d9bc" : "#147d67";
-  const QString accentText = dark ? "#0c2b25" : "#ffffff";
-  const QString selected = dark ? "#24483f" : "#d5eae3";
-  const QString input = dark ? "#101e2d" : "#f8fafc";
-  const QString errorBg = dark ? "#3d2730" : "#fff0ed";
-  const QString errorText = dark ? "#ffb5ab" : "#9b3836";
-  const QString successBg = dark ? "#1d3d38" : "#e3f5ec";
-  const QString successText = dark ? "#8ee4ba" : "#236a4b";
-  const QString warningBg = dark ? "#453727" : "#fff3dc";
-  const QString warningText = dark ? "#f8d18c" : "#8a5a16";
+  const QString background = dark ? "#171717" : "#f3f3f3";
+  const QString sidebar = dark ? "#202020" : "#e8e8e8";
+  const QString card = dark ? "#282828" : "#ffffff";
+  const QString border = dark ? "#414141" : "#d7d7d7";
+  const QString text = dark ? "#f2f2f2" : "#242424";
+  const QString muted = dark ? "#adadad" : "#686868";
+  const QString accent = dark ? "#e0e0e0" : "#383838";
+  const QString accentText = dark ? "#202020" : "#ffffff";
+  const QString selected = dark ? "#3b3b3b" : "#d9d9d9";
+  const QString input = dark ? "#222222" : "#f8f8f8";
+  const QString errorBg = dark ? "#323232" : "#eeeeee";
+  const QString errorText = dark ? "#c9c9c9" : "#555555";
+  const QString successBg = dark ? "#303030" : "#e9e9e9";
+  const QString successText = dark ? "#e1e1e1" : "#494949";
+  const QString warningBg = dark ? "#353535" : "#e5e5e5";
+  const QString warningText = dark ? "#bcbcbc" : "#606060";
   return QStringLiteral(R"QSS(
     QWidget#windowSurface, QWidget#content, QScrollArea#contentScroll { background: %1; }
     QWidget#sidebar { background: %2; border-right: 1px solid %4; }
