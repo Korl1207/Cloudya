@@ -3,12 +3,15 @@
 
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QPalette>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -20,78 +23,218 @@ struct ScanOutcome {
   cloudya::ScanReport report;
   int fileCount = 0;
 };
+
+QString windowStyle(bool dark) {
+  const QString background = dark ? "#0c1421" : "#f4f7fa";
+  const QString sidebar = dark ? "#111d2c" : "#eaf1f5";
+  const QString card = dark ? "#172639" : "#ffffff";
+  const QString border = dark ? "#2a4055" : "#d9e3ea";
+  const QString text = dark ? "#eef5f8" : "#193040";
+  const QString muted = dark ? "#a4b7c5" : "#647b8a";
+  const QString accent = dark ? "#63d9bc" : "#147d67";
+  const QString accentText = dark ? "#0c2b25" : "#ffffff";
+  const QString selected = dark ? "#24483f" : "#d5eae3";
+  const QString input = dark ? "#101e2d" : "#f8fafc";
+  const QString errorBg = dark ? "#3d2730" : "#fff0ed";
+  const QString errorText = dark ? "#ffb5ab" : "#9b3836";
+  const QString successBg = dark ? "#1d3d38" : "#e3f5ec";
+  const QString successText = dark ? "#8ee4ba" : "#236a4b";
+  const QString warningBg = dark ? "#453727" : "#fff3dc";
+  const QString warningText = dark ? "#f8d18c" : "#8a5a16";
+  return QStringLiteral(R"QSS(
+    QWidget#windowSurface, QWidget#content, QScrollArea#contentScroll { background: %1; }
+    QWidget#sidebar { background: %2; border-right: 1px solid %4; }
+    QFrame#card, QFrame#statusCard {
+      background: %3; border: 1px solid %4; border-radius: 16px;
+    }
+    QLabel { color: %5; background: transparent; }
+    QLabel#brand { font-size: 23px; font-weight: 750; letter-spacing: -0.5px; }
+    QLabel#pageTitle { font-size: 25px; font-weight: 750; }
+    QLabel#folderTitle { font-size: 21px; font-weight: 700; }
+    QLabel#eyebrow { color: %6; font-size: 10px; font-weight: 750; letter-spacing: 1.5px; }
+    QLabel#secondary, QLabel#folderPath, QLabel#listenPortLabel, QLabel#securityNote {
+      color: %6; font-size: 12px;
+    }
+    QLabel#syncStatus { font-size: 14px; font-weight: 600; }
+    QListWidget#folderList {
+      background: transparent; border: none; outline: none; color: %5;
+      font-size: 13px;
+    }
+    QListWidget#folderList::item { border-radius: 10px; padding: 11px 12px; margin: 3px 0; }
+    QListWidget#folderList::item:hover { background: %9; }
+    QListWidget#folderList::item:selected { background: %9; color: %5; font-weight: 700; }
+    QLineEdit#endpointEdit {
+      background: %10; color: %5; border: 1px solid %4; border-radius: 9px;
+      padding: 10px 12px; selection-background-color: %7;
+    }
+    QLineEdit#endpointEdit:focus { border: 2px solid %7; padding: 9px 11px; }
+    QPushButton {
+      background: %10; color: %5; border: 1px solid %4; border-radius: 9px;
+      padding: 10px 17px; font-weight: 650; min-height: 18px;
+    }
+    QPushButton:hover { border-color: %7; }
+    QPushButton:pressed { background: %9; }
+    QPushButton:disabled { color: %6; opacity: 0.6; }
+    QPushButton#addFolderButton, QPushButton#syncButton {
+      background: %7; color: %8; border-color: %7;
+    }
+    QPushButton#addFolderButton:hover, QPushButton#syncButton:hover { background: %9; color: %5; }
+    QFrame#statusCard[phase="error"] { background: %11; border-color: %12; }
+    QFrame#statusCard[phase="error"] QLabel#syncStatus { color: %12; }
+    QFrame#statusCard[phase="complete"] { background: %13; border-color: %14; }
+    QFrame#statusCard[phase="complete"] QLabel#syncStatus { color: %14; }
+    QFrame#statusCard[phase="conflict"] { background: %15; border-color: %16; }
+    QFrame#statusCard[phase="conflict"] QLabel#syncStatus { color: %16; }
+  )QSS")
+      .arg(background, sidebar, card, border, text, muted, accent, accentText,
+           selected, input, errorBg, errorText, successBg, successText,
+           warningBg, warningText);
+}
 } // namespace
 
 MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
                        QWidget *parent)
     : QMainWindow(parent), profileDirectory_(std::move(profileDirectory)) {
   setWindowTitle(tr("Cloudya"));
-  setMinimumSize(820, 560);
+  setMinimumSize(860, 590);
+  resize(1040, 700);
   auto *central = new QWidget(this);
+  central->setObjectName("windowSurface");
+  central->setStyleSheet(
+      windowStyle(palette().color(QPalette::Window).lightness() < 128));
   auto *columns = new QHBoxLayout(central);
+  columns->setContentsMargins(0, 0, 0, 0);
+  columns->setSpacing(0);
   auto *sidebar = new QWidget(central);
-  sidebar->setMinimumWidth(210);
-  sidebar->setMaximumWidth(290);
+  sidebar->setObjectName("sidebar");
+  sidebar->setFixedWidth(250);
   auto *sideLayout = new QVBoxLayout(sidebar);
+  sideLayout->setContentsMargins(20, 28, 20, 22);
+  sideLayout->setSpacing(12);
+  auto *brand = new QLabel(tr("cloudya"), sidebar);
+  brand->setObjectName("brand");
   auto *sideTitle = new QLabel(tr("Folders"), sidebar);
+  sideTitle->setObjectName("eyebrow");
   QFont titleFont = sideTitle->font();
   titleFont.setBold(true);
-  sideTitle->setFont(titleFont);
+  folderCount_ = new QLabel(tr("0 folders"), sidebar);
+  folderCount_->setObjectName("secondary");
   folderList_ = new QListWidget(sidebar);
   folderList_->setObjectName("folderList");
-  auto *addButton = new QPushButton(tr("+ Add folder"), sidebar);
+  folderList_->setSpacing(3);
+  auto *addButton = new QPushButton(tr("＋  Add folder"), sidebar);
   addButton->setObjectName("addFolderButton");
+  sideLayout->addWidget(brand);
+  sideLayout->addSpacing(26);
   sideLayout->addWidget(sideTitle);
+  sideLayout->addWidget(folderCount_);
   sideLayout->addWidget(folderList_, 1);
   sideLayout->addWidget(addButton);
 
-  auto *detail = new QWidget(central);
+  auto *scroll = new QScrollArea(central);
+  scroll->setObjectName("contentScroll");
+  scroll->setFrameShape(QFrame::NoFrame);
+  scroll->setWidgetResizable(true);
+  scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  auto *detail = new QWidget(scroll);
+  detail->setObjectName("content");
   auto *detailLayout = new QVBoxLayout(detail);
-  folderTitle_ = new QLabel(tr("Select a folder"), detail);
+  detailLayout->setContentsMargins(36, 30, 36, 30);
+  detailLayout->setSpacing(18);
+  auto *pageTitle = new QLabel(tr("Workspace"), detail);
+  pageTitle->setObjectName("pageTitle");
+  auto *pageSubtitle =
+      new QLabel(tr("Your folders and devices, all in one place."), detail);
+  pageSubtitle->setObjectName("secondary");
+  auto *folderCard = new QFrame(detail);
+  folderCard->setObjectName("card");
+  auto *folderLayout = new QVBoxLayout(folderCard);
+  folderLayout->setContentsMargins(24, 21, 24, 22);
+  folderLayout->setSpacing(10);
+  auto *folderEyebrow = new QLabel(tr("SELECTED FOLDER"), folderCard);
+  folderEyebrow->setObjectName("eyebrow");
+  folderTitle_ = new QLabel(tr("Select a folder"), folderCard);
   folderTitle_->setObjectName("folderTitle");
-  folderTitle_->setFont(titleFont);
-  folderPath_ = new QLabel(detail);
+  folderPath_ = new QLabel(tr("Choose a folder from the sidebar, or add one."),
+                           folderCard);
   folderPath_->setObjectName("folderPath");
   folderPath_->setWordWrap(true);
-  scanButton_ = new QPushButton(tr("Scan folder"), detail);
+  scanButton_ = new QPushButton(tr("Scan folder"), folderCard);
   scanButton_->setObjectName("scanButton");
-  syncButton_ = new QPushButton(tr("Sync now"), detail);
+  syncButton_ = new QPushButton(tr("Sync now"), folderCard);
   syncButton_->setObjectName("syncButton");
   auto *folderActions = new QHBoxLayout;
+  folderActions->setSpacing(10);
   folderActions->addWidget(scanButton_);
   folderActions->addWidget(syncButton_);
   folderActions->addStretch();
-  endpoint_ = new QLineEdit(detail);
+  folderLayout->addWidget(folderEyebrow);
+  folderLayout->addWidget(folderTitle_);
+  folderLayout->addWidget(folderPath_);
+  folderLayout->addSpacing(8);
+  folderLayout->addLayout(folderActions);
+
+  auto *peerCard = new QFrame(detail);
+  peerCard->setObjectName("card");
+  auto *peerLayout = new QVBoxLayout(peerCard);
+  peerLayout->setContentsMargins(24, 21, 24, 22);
+  peerLayout->setSpacing(11);
+  auto *peerTitle = new QLabel(tr("Connect a device"), peerCard);
+  peerTitle->setObjectName("folderTitle");
+  auto *peerDescription = new QLabel(
+      tr("Enter the address shown on another device in your network."),
+      peerCard);
+  peerDescription->setObjectName("secondary");
+  auto *peerEyebrow = new QLabel(tr("LOCAL NETWORK"), peerCard);
+  peerEyebrow->setObjectName("eyebrow");
+  endpoint_ = new QLineEdit(peerCard);
   endpoint_->setObjectName("endpointEdit");
   endpoint_->setPlaceholderText(tr("192.168.1.10:4242"));
-  connectButton_ = new QPushButton(tr("Connect"), detail);
+  connectButton_ = new QPushButton(tr("Connect"), peerCard);
   connectButton_->setObjectName("connectButton");
   auto *peerActions = new QHBoxLayout;
+  peerActions->setSpacing(10);
   peerActions->addWidget(endpoint_, 1);
   peerActions->addWidget(connectButton_);
   auto *securityNote = new QLabel(tr("TCP connection only. Secure pairing and "
                                      "file transfer are not available yet."),
-                                  detail);
+                                  peerCard);
+  securityNote->setObjectName("securityNote");
   securityNote->setWordWrap(true);
-  listenPortLabel_ = new QLabel(detail);
+  listenPortLabel_ = new QLabel(peerCard);
   listenPortLabel_->setObjectName("listenPortLabel");
-  status_ = new QLabel(detail);
+  peerLayout->addWidget(peerEyebrow);
+  peerLayout->addWidget(peerTitle);
+  peerLayout->addWidget(peerDescription);
+  peerLayout->addSpacing(4);
+  peerLayout->addLayout(peerActions);
+  peerLayout->addWidget(listenPortLabel_);
+  peerLayout->addWidget(securityNote);
+
+  statusCard_ = new QFrame(detail);
+  statusCard_->setObjectName("statusCard");
+  statusCard_->setProperty("phase", "idle");
+  auto *statusLayout = new QVBoxLayout(statusCard_);
+  statusLayout->setContentsMargins(24, 18, 24, 19);
+  statusLayout->setSpacing(7);
+  auto *statusEyebrow = new QLabel(tr("ACTIVITY"), statusCard_);
+  statusEyebrow->setObjectName("eyebrow");
+  status_ = new QLabel(statusCard_);
   status_->setObjectName("syncStatus");
   status_->setWordWrap(true);
   status_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  detailLayout->addWidget(folderTitle_);
-  detailLayout->addWidget(folderPath_);
-  detailLayout->addLayout(folderActions);
-  detailLayout->addSpacing(20);
-  detailLayout->addWidget(new QLabel(tr("Device address (IPv4:port)"), detail));
-  detailLayout->addLayout(peerActions);
-  detailLayout->addWidget(listenPortLabel_);
-  detailLayout->addWidget(securityNote);
-  detailLayout->addSpacing(20);
-  detailLayout->addWidget(status_);
+  statusLayout->addWidget(statusEyebrow);
+  statusLayout->addWidget(status_);
+  detailLayout->addWidget(pageTitle);
+  detailLayout->addWidget(pageSubtitle);
+  detailLayout->addSpacing(5);
+  detailLayout->addWidget(folderCard);
+  detailLayout->addWidget(peerCard);
+  detailLayout->addWidget(statusCard_);
   detailLayout->addStretch();
+  scroll->setWidget(detail);
   columns->addWidget(sidebar);
-  columns->addWidget(detail, 1);
+  columns->addWidget(scroll, 1);
   setCentralWidget(central);
 
   connect(addButton, &QPushButton::clicked, this, [this] {
@@ -165,6 +308,9 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
             QFileInfo(folder.absoluteRoot).fileName(), folderList_);
         item->setToolTip(folder.absoluteRoot);
       }
+      folderCount_->setText(folders_.size() == 1
+                                ? tr("1 folder")
+                                : tr("%1 folders").arg(folders_.size()));
       if (!folders_.isEmpty())
         folderList_->setCurrentRow(0);
     }
@@ -172,6 +318,14 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
   updateActions();
   if (!folderId_.isNull())
     scanFolder();
+  else if (status_->text().isEmpty())
+    setSyncStatus({cloudya::SyncPhase::Idle,
+                   {},
+                   {},
+                   0,
+                   0,
+                   {},
+                   tr("Add a folder to get started.")});
 }
 
 bool MainWindow::addFolder(const QString &path) {
@@ -193,6 +347,9 @@ bool MainWindow::addFolder(const QString &path) {
     return false;
   }
   folders_.append({id, canonical, {}});
+  folderCount_->setText(folders_.size() == 1
+                            ? tr("1 folder")
+                            : tr("%1 folders").arg(folders_.size()));
   auto *item =
       new QListWidgetItem(QFileInfo(canonical).fileName(), folderList_);
   item->setToolTip(canonical);
@@ -205,7 +362,7 @@ void MainWindow::selectFolder(int row) {
   if (row < 0 || row >= folders_.size()) {
     folderId_ = {};
     folderTitle_->setText(tr("Select a folder"));
-    folderPath_->clear();
+    folderPath_->setText(tr("Choose a folder from the sidebar, or add one."));
   } else {
     const auto &folder = folders_[row];
     folderId_ = folder.folderId;
@@ -225,6 +382,7 @@ void MainWindow::updateActions() {
 
 void MainWindow::setSyncStatus(const cloudya::SyncStatus &status) {
   QString label;
+  const char *phase = "idle";
   switch (status.phase) {
   case cloudya::SyncPhase::Idle:
     label = tr("Ready");
@@ -240,12 +398,15 @@ void MainWindow::setSyncStatus(const cloudya::SyncStatus &status) {
     break;
   case cloudya::SyncPhase::Conflict:
     label = tr("Conflict");
+    phase = "conflict";
     break;
   case cloudya::SyncPhase::Error:
     label = tr("Error");
+    phase = "error";
     break;
   case cloudya::SyncPhase::Complete:
     label = tr("Complete");
+    phase = "complete";
     break;
   }
   if (!status.relativePath.isEmpty())
@@ -254,6 +415,10 @@ void MainWindow::setSyncStatus(const cloudya::SyncStatus &status) {
     label += tr(": %1").arg(status.errorMessage);
   status_->setText(label);
   status_->setAccessibleName(label);
+  statusCard_->setProperty("phase", phase);
+  statusCard_->style()->unpolish(statusCard_);
+  statusCard_->style()->polish(statusCard_);
+  statusCard_->update();
 }
 
 void MainWindow::scanFolder(bool forSync) {

@@ -10,6 +10,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPushButton;
+class QFrame;
 
 class MainWindow : public QMainWindow {
 public:
@@ -33,8 +34,10 @@ private:
   QListWidget *folderList_ = nullptr;
   QLabel *folderTitle_ = nullptr;
   QLabel *folderPath_ = nullptr;
+  QLabel *folderCount_ = nullptr;
   QLabel *listenPortLabel_ = nullptr;
   QLabel *status_ = nullptr;
+  QFrame *statusCard_ = nullptr;
   QLineEdit *endpoint_ = nullptr;
   QPushButton *connectButton_ = nullptr;
   QPushButton *scanButton_ = nullptr;
