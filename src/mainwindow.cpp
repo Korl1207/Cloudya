@@ -22,7 +22,8 @@ struct ScanOutcome {
 };
 } // namespace
 
-MainWindow::MainWindow(QString profileDirectory, QWidget *parent)
+MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
+                       QWidget *parent)
     : QMainWindow(parent), profileDirectory_(std::move(profileDirectory)) {
   setWindowTitle(tr("Cloudya"));
   setMinimumSize(820, 560);
@@ -72,6 +73,8 @@ MainWindow::MainWindow(QString profileDirectory, QWidget *parent)
                                      "file transfer are not available yet."),
                                   detail);
   securityNote->setWordWrap(true);
+  listenPortLabel_ = new QLabel(detail);
+  listenPortLabel_->setObjectName("listenPortLabel");
   status_ = new QLabel(detail);
   status_->setObjectName("syncStatus");
   status_->setWordWrap(true);
@@ -82,6 +85,7 @@ MainWindow::MainWindow(QString profileDirectory, QWidget *parent)
   detailLayout->addSpacing(20);
   detailLayout->addWidget(new QLabel(tr("Device address (IPv4:port)"), detail));
   detailLayout->addLayout(peerActions);
+  detailLayout->addWidget(listenPortLabel_);
   detailLayout->addWidget(securityNote);
   detailLayout->addSpacing(20);
   detailLayout->addWidget(status_);
@@ -131,6 +135,13 @@ MainWindow::MainWindow(QString profileDirectory, QWidget *parent)
                        {},
                        error.message});
       });
+
+  const auto listening = transport_.listen(QHostAddress::AnyIPv4, listenPort);
+  listenPortLabel_->setText(
+      listening.ok()
+          ? tr("This device listens on TCP port %1")
+                .arg(transport_.listeningPort())
+          : tr("Cannot listen for connections: %1").arg(listening.message));
 
   cloudya::LocalIndex index(profileDirectory_);
   const auto opened = index.open();

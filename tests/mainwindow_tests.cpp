@@ -7,7 +7,6 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
-#include <QTcpServer>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -101,10 +100,15 @@ private slots:
   }
 
   void connectionReportsTransportEvents() {
-    QTcpServer server;
-    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
+    MainWindow peer(temp.filePath("peer"));
+    auto *listenLabel = peer.findChild<QLabel *>("listenPortLabel");
+    QVERIFY(listenLabel);
+    bool portOk = false;
+    const auto port = listenLabel->text().section(' ', -1).toUShort(&portOk);
+    QVERIFY(portOk);
+    QVERIFY(port > 0);
     MainWindow window(temp.filePath("profile"));
     auto *status = window.findChild<QLabel *>("syncStatus");
     auto *endpoint = window.findChild<QLineEdit *>("endpointEdit");
@@ -112,7 +116,7 @@ private slots:
     QVERIFY(status);
     QVERIFY(endpoint);
     QVERIFY(button);
-    endpoint->setText(QString("127.0.0.1:%1").arg(server.serverPort()));
+    endpoint->setText(QString("127.0.0.1:%1").arg(port));
     button->click();
     QVERIFY(status->text().contains("Connecting"));
     QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("Pairing"), 5000);

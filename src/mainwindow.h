@@ -13,7 +13,8 @@ class QPushButton;
 
 class MainWindow : public QMainWindow {
 public:
-  explicit MainWindow(QString profileDirectory, QWidget *parent = nullptr);
+  explicit MainWindow(QString profileDirectory, quint16 listenPort = 0,
+                      QWidget *parent = nullptr);
   bool addFolder(const QString &path);
   void setSyncStatus(const cloudya::SyncStatus &status);
 
@@ -32,6 +33,7 @@ private:
   QListWidget *folderList_ = nullptr;
   QLabel *folderTitle_ = nullptr;
   QLabel *folderPath_ = nullptr;
+  QLabel *listenPortLabel_ = nullptr;
   QLabel *status_ = nullptr;
   QLineEdit *endpoint_ = nullptr;
   QPushButton *connectButton_ = nullptr;
