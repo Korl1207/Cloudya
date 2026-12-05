@@ -107,7 +107,8 @@ QString windowStyle(bool dark) {
 MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
                        QWidget *parent)
     : QMainWindow(parent), profileDirectory_(std::move(profileDirectory)),
-      security_(profileDirectory_), transport_(&security_) {
+      security_(profileDirectory_), transport_(&security_),
+      exchange_(profileDirectory_, &security_, &transport_, this) {
   setWindowTitle(tr("Cloudya"));
   setMinimumSize(860, 590);
   resize(1080, 850);
@@ -233,9 +234,8 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
   peerActions->addWidget(endpoint_, 1);
   peerActions->addWidget(connectButton_);
   auto *securityNote =
-      new QLabel(tr("TLS protects this connection. File transfer "
-                    "will be available after the sync engine is connected."),
-                 peerCard);
+      new QLabel(tr("TLS protects this connection. Folder indexes are exchanged "
+                    "after an invitation is accepted."), peerCard);
   securityNote->setObjectName("securityNote");
   securityNote->setWordWrap(true);
   listenPortLabel_ = new QLabel(peerCard);
@@ -285,8 +285,38 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
   connect(folderList_, &QListWidget::currentRowChanged, this,
           &MainWindow::selectFolder);
   connect(scanButton_, &QPushButton::clicked, this, [this] { scanFolder(); });
-  connect(syncButton_, &QPushButton::clicked, this,
-          [this] { scanFolder(true); });
+  connect(syncButton_, &QPushButton::clicked, this, &MainWindow::syncFolder);
+  connect(&exchange_, &cloudya::IndexExchange::statusChanged, this,
+          &MainWindow::setSyncStatus);
+  connect(&exchange_, &cloudya::IndexExchange::invitationReceived, this,
+          [this](const QUuid &peer, const QUuid &folder, const QString &name) {
+            if (QMessageBox::question(this, tr("Folder invitation"),
+                  tr("Device %1 offers folder %2. Choose an empty local folder?")
+                    .arg(peer.toString(QUuid::WithoutBraces), name)) !=
+                QMessageBox::Yes) {
+              exchange_.reject(folder, peer, tr("Invitation declined"));
+              return;
+            }
+            const auto root = QFileDialog::getExistingDirectory(
+                this, tr("Choose empty folder for %1").arg(name));
+            if (root.isEmpty()) {
+              exchange_.reject(folder, peer, tr("No folder selected"));
+              return;
+            }
+            const auto result = exchange_.accept(folder, peer, root);
+            if (!result.ok()) {
+              setSyncStatus({cloudya::SyncPhase::Error, folder, {}, 0, 0,
+                             result.code, result.message});
+              return;
+            }
+            folders_.append({folder, QFileInfo(root).canonicalFilePath(), {peer}});
+            auto *item = new QListWidgetItem(QFileInfo(root).fileName(), folderList_);
+            item->setToolTip(root);
+            folderCount_->setText(tr("%1 folders").arg(folders_.size()));
+            folderList_->setCurrentRow(folders_.size() - 1);
+            setSyncStatus({cloudya::SyncPhase::Syncing, folder, {}, 0, 0, {},
+                           tr("Exchanging folder indexes…")});
+          });
   connect(connectButton_, &QPushButton::clicked, this,
           &MainWindow::connectToPeer);
   connect(endpoint_, &QLineEdit::returnPressed, this,
@@ -725,4 +755,18 @@ void MainWindow::connectToPeer() {
   updateActions();
   setSyncStatus(
       {cloudya::SyncPhase::Connecting, folderId_, {}, 0, 0, {}, value});
+}
+
+void MainWindow::syncFolder() {
+  if (folderId_.isNull() || connectedPeerId_.isNull()) {
+    setSyncStatus({cloudya::SyncPhase::Error, folderId_, {}, 0, 0,
+                   "NOT_CONNECTED", tr("Connect to a trusted device first.")});
+    return;
+  }
+  const auto result = exchange_.isAccepted(folderId_, connectedPeerId_)
+      ? exchange_.start(folderId_, connectedPeerId_)
+      : exchange_.invite(folderId_, connectedPeerId_);
+  if (!result.ok())
+    setSyncStatus({cloudya::SyncPhase::Error, folderId_, {}, 0, 0,
+                   result.code, result.message});
 }

@@ -23,8 +23,10 @@ add_library(cloud_contracts STATIC
     src/storage/local_index.h
     src/security/profile_security.cpp
     src/security/profile_security.h
+    src/sync/index_exchange.cpp
+    src/sync/index_exchange.h
 )
-target_link_libraries(cloud_contracts PUBLIC Qt6::Network Qt6::Sql OpenSSL::Crypto)
+target_link_libraries(cloud_contracts PUBLIC Qt6::Network Qt6::Sql Qt6::Concurrent OpenSSL::Crypto)
 if(WIN32)
     target_link_libraries(cloud_contracts PUBLIC Advapi32)
 endif()
@@ -60,4 +62,7 @@ if(BUILD_TESTING)
     add_executable(tls_peer_transport_tests tests/tls_peer_transport_tests.cpp)
     target_link_libraries(tls_peer_transport_tests PRIVATE cloud_contracts Qt6::Test)
     add_test(NAME tls_peer_transport_tests COMMAND tls_peer_transport_tests)
+    add_executable(index_exchange_tests tests/index_exchange_tests.cpp)
+    target_link_libraries(index_exchange_tests PRIVATE cloud_contracts Qt6::Test)
+    add_test(NAME index_exchange_tests COMMAND index_exchange_tests)
 endif()

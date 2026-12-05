@@ -104,7 +104,7 @@ private slots:
     QVERIFY(status->text().contains("IPv4"));
     sync->click();
     QTRY_VERIFY_WITH_TIMEOUT(sync->isEnabled(), 5000);
-    QVERIFY(status->text().contains("Secure file transfer"));
+    QVERIFY(status->text().contains("Connect to a trusted device"));
   }
 
   void connectionReportsTransportEvents() {

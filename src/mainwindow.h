@@ -3,6 +3,7 @@
 #include "core/types.h"
 #include "network/tls_peer_transport.h"
 #include "security/profile_security.h"
+#include "sync/index_exchange.h"
 
 #include <QMainWindow>
 #include <QUuid>
@@ -25,6 +26,7 @@ private:
   void selectFolder(int row);
   void scanFolder(bool forSync = false);
   void connectToPeer();
+  void syncFolder();
   void refreshPeers();
   void updateActions();
   QString profileDirectory_;
@@ -36,6 +38,7 @@ private:
   bool pendingScan_ = false;
   cloudya::ProfileSecurity security_;
   cloudya::network::TlsPeerTransport transport_;
+  cloudya::IndexExchange exchange_;
   QListWidget *folderList_ = nullptr;
   QLabel *folderTitle_ = nullptr;
   QLabel *folderPath_ = nullptr;
