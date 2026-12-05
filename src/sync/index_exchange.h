@@ -7,6 +7,10 @@
 #include <QSqlDatabase>
 #include <QJsonObject>
 #include <QTimer>
+#include <QFile>
+#include <QSaveFile>
+#include <QCryptographicHash>
+#include <memory>
 
 namespace cloudya {
 
@@ -65,6 +69,14 @@ private:
   void plan();
   void sendNextRequest();
   void receiveRequest(const QJsonObject &object);
+  void sendChunk();
+  void receiveBegin(const QJsonObject &object);
+  void receiveChunk(const QByteArray &payload);
+  void receiveFileEnd(const QJsonObject &object);
+  void receiveStored(const QJsonObject &object);
+  void transferError(const QString &code, const QString &message,
+                     const QString &path, const QUuid &transferId = {});
+  void finishIfReady();
   void fail(const QString &code, const QString &message);
   void clear();
   QString rootFor(const QUuid &folderId) const;
@@ -77,6 +89,25 @@ private:
   Session session_;
   QUuid pendingInvitePeer_;
   QUuid pendingInviteFolder_;
+  QFile outgoing_;
+  FileVersion outgoingVersion_;
+  QUuid outgoingId_;
+  quint64 outgoingOffset_ = 0;
+  bool awaitingStored_ = false;
+  std::unique_ptr<QSaveFile> incoming_;
+  std::unique_ptr<QCryptographicHash> incomingHash_;
+  FileVersion incomingVersion_;
+  QUuid incomingId_;
+  QUuid rejectedId_;
+  quint64 incomingOffset_ = 0;
+  QByteArray targetBaseline_;
+  QString requestedPath_;
+  QUuid requestedVersion_;
+  int failedCount_ = 0;
+  quint64 remoteFailedCount_ = 0;
+  bool remoteComplete_ = false;
+  bool localComplete_ = false;
+  bool finalReported_ = false;
 };
 
 } // namespace cloudya
