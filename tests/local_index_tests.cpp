@@ -269,6 +269,46 @@ private slots:
             QCOMPARE(index.versions(folder).value->size(), 1);
         }
     }
+
+    void equalContentMergesVectorsWithoutLosingIds() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        QVERIFY(QDir().mkpath(root));
+        put(root + "/same.txt", "same bytes");
+        LocalIndex index(temp.filePath("profile"));
+        QVERIFY(index.open().ok());
+        const auto folder = QUuid::createUuid();
+        QVERIFY(index.bindFolder(folder, root).ok());
+        FileVersion first;
+        first.versionId = QUuid::createUuid();
+        first.folderId = folder;
+        first.relativePath = "same.txt";
+        first.size = 10;
+        first.sha256 = QCryptographicHash::hash("same bytes", QCryptographicHash::Sha256);
+        first.vector.insert(index.deviceId(), 1);
+        first.availability = ContentAvailability::Available;
+        QVERIFY(index.recordAccepted(first).ok());
+        QVERIFY(index.archiveCurrent(folder, first.relativePath).ok());
+        auto second = first;
+        second.versionId = QUuid::createUuid();
+        const auto remote = QUuid::createUuid();
+        second.vector.clear();
+        second.vector.insert(remote, 3);
+        QVERIFY(index.recordAccepted(second).ok());
+        auto versions = index.versions(folder);
+        QVERIFY(versions.ok());
+        QCOMPARE(versions.value->size(), 2);
+        for (const auto &version : *versions.value) {
+            QCOMPARE(version.vector.value(index.deviceId()), quint64(1));
+            QCOMPARE(version.vector.value(remote), quint64(3));
+        }
+        second.vector[remote] = 4;
+        QVERIFY(index.mergeKnownVersion(second).ok());
+        versions = index.versions(folder);
+        for (const auto &version : *versions.value)
+            QCOMPARE(version.vector.value(remote), quint64(4));
+    }
 };
 
 QTEST_MAIN(LocalIndexTests)

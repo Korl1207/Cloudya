@@ -27,6 +27,7 @@ private:
   void scanFolder(bool forSync = false);
   void connectToPeer();
   void syncFolder();
+  void resolveConflicts();
   void refreshPeers();
   void updateActions();
   QString profileDirectory_;
@@ -52,4 +53,5 @@ private:
   QPushButton *grantButton_ = nullptr;
   QPushButton *scanButton_ = nullptr;
   QPushButton *syncButton_ = nullptr;
+  QPushButton *resolveButton_ = nullptr;
 };

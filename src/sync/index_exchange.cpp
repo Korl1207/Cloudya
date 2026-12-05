@@ -326,13 +326,22 @@ void IndexExchange::scanAndSnapshot() {
       const auto &issue = report.value->issues.first();
       fail(issue.code, issue.relativePath + ": " + issue.message); return;
     }
+    LocalIndex index(profileDirectory_);
+    auto opened = index.open();
+    if (!opened.ok()) { fail(opened.code, opened.message); return; }
+    const auto entries = index.versions(folder);
+    if (!entries.ok()) { fail(entries.result.code, entries.result.message); return; }
     QSqlQuery query(db_);
-    query.prepare("INSERT INTO local_snapshot(path,version_id,size,sha,vector,available) "
-                  "SELECT v.path,v.version_id,v.size,v.sha256,v.vector,v.available "
-                  "FROM current_files c JOIN versions v ON v.version_id=c.version_id "
-                  "WHERE c.folder_id=? ORDER BY CAST(v.path AS BLOB),v.version_id");
-    query.addBindValue(id(folder));
-    if (!query.exec()) { fail("DATABASE", query.lastError().text()); return; }
+    query.prepare("INSERT INTO local_snapshot(path,version_id,size,sha,vector,available) VALUES(?,?,?,?,?,?)");
+    for (const auto &version : *entries.value) {
+      query.bindValue(0, version.relativePath);
+      query.bindValue(1, id(version.versionId));
+      query.bindValue(2, QVariant::fromValue<qulonglong>(version.size));
+      query.bindValue(3, version.sha256);
+      query.bindValue(4, json(vectorObject(version.vector)));
+      query.bindValue(5, version.availability == ContentAvailability::Available ? 1 : 0);
+      if (!query.exec()) { fail("DATABASE", query.lastError().text()); return; }
+    }
     session_.localSnapshot = QUuid::createUuid();
     session_.scanning = false;
     QTimer::singleShot(0, this, &IndexExchange::sendNextPage);
@@ -572,6 +581,9 @@ void IndexExchange::plan() {
   if (!session_.active || !session_.localEnd || !session_.remoteEnd ||
       session_.planned) return;
   int requests = 0;
+  LocalIndex index(profileDirectory_);
+  const auto opened = index.open();
+  if (!opened.ok()) { fail(opened.code, opened.message); return; }
   QSqlQuery remote(db_);
   if (!remote.exec("SELECT path,version_id,size,sha,vector,available FROM remote_snapshot ORDER BY CAST(path AS BLOB),version_id")) {
     fail("DATABASE", remote.lastError().text()); return;
@@ -588,9 +600,15 @@ void IndexExchange::plan() {
     bool concurrent = false;
     while (local.next()) {
       const auto existing = dbVersion(local, session_.folderId);
-      if (existing.versionId == candidate.versionId &&
-          existing.sha256 != candidate.sha256) mismatch = true;
-      if (existing.sha256 == candidate.sha256 &&
+      if (existing.versionId == candidate.versionId) {
+        if (existing.sha256 != candidate.sha256 || existing.size != candidate.size)
+          mismatch = true;
+        else {
+          const auto merged = index.mergeKnownVersion(candidate);
+          if (!merged.ok()) { fail(merged.code, merged.message); return; }
+        }
+      }
+      if (existing.versionId == candidate.versionId && existing.sha256 == candidate.sha256 &&
           existing.availability == ContentAvailability::Available) haveBytes = true;
       if (existing.sha256 != candidate.sha256 &&
           existing.vector == candidate.vector) mismatch = true;
@@ -605,11 +623,9 @@ void IndexExchange::plan() {
       fail("VERSION_MISMATCH", candidate.relativePath); return;
     }
     if (concurrent) {
-      ++failedCount_;
       emit statusChanged({SyncPhase::Conflict, session_.folderId,
                           candidate.relativePath, 0, 0, "CONFLICT",
-                          "Concurrent versions need conflict resolution"});
-      continue;
+                          "Concurrent versions are being preserved"});
     }
     if (!haveBytes && !dominated &&
         candidate.availability == ContentAvailability::Available) {
@@ -687,7 +703,10 @@ void IndexExchange::receiveRequest(const QJsonObject &object) {
     return;
   }
   outgoingVersion_ = dbVersion(query, session_.folderId);
-  const auto name = QDir(rootFor(session_.folderId)).filePath(path);
+  LocalIndex index(profileDirectory_);
+  const auto opened = index.open();
+  if (!opened.ok()) { transferError(opened.code, opened.message, path); return; }
+  const auto name = index.contentPath(outgoingVersion_);
   if (!safeTarget(rootFor(session_.folderId), path) ||
       digest(name) != outgoingVersion_.sha256) {
     transferError("CONTENT_UNAVAILABLE", "Source changed since index scan", path);
@@ -802,9 +821,31 @@ void IndexExchange::receiveBegin(const QJsonObject &object) {
     transferError("INVALID_PATH", "Target contains redirected component", version.relativePath, transfer);
     return;
   }
-  const auto target = QDir(root).filePath(version.relativePath);
-  const QFileInfo targetInfo(target);
-  targetBaseline_ = targetInfo.exists() ? digest(target) : QByteArray{};
+  LocalIndex index(profileDirectory_);
+  const auto opened = index.open();
+  if (!opened.ok()) { transferError(opened.code, opened.message, version.relativePath, transfer); return; }
+  const auto primary = QDir(root).filePath(version.relativePath);
+  incomingConflict_ = false;
+  incomingArchiveOnly_ = false;
+  QSqlQuery current(db_);
+  current.prepare("SELECT v.version_id,v.vector,v.sha256 FROM current_files c JOIN versions v ON v.version_id=c.version_id WHERE c.folder_id=? AND c.path=?");
+  current.addBindValue(id(version.folderId));
+  current.addBindValue(version.relativePath);
+  if (!current.exec()) { transferError("DATABASE", current.lastError().text(), version.relativePath, transfer); return; }
+  if (current.next()) {
+    const auto currentId = QUuid(current.value(0).toString());
+    QHash<QUuid, quint64> currentVector;
+    const auto vector = QJsonDocument::fromJson(current.value(1).toByteArray()).object();
+    for (auto it = vector.begin(); it != vector.end(); ++it)
+      currentVector.insert(QUuid(it.key()), it.value().toString().toULongLong());
+    incomingConflict_ = current.value(2).toByteArray() != version.sha256 &&
+        !dominates(currentVector, version.vector) &&
+        !dominates(version.vector, currentVector) && currentVector != version.vector;
+    incomingArchiveOnly_ = incomingConflict_ && id(currentId) < id(version.versionId);
+  }
+  const auto target = incomingArchiveOnly_ ? index.archivedPath(version) : primary;
+  const QFileInfo targetInfo(primary);
+  targetBaseline_ = targetInfo.exists() ? digest(primary) : QByteArray{};
   if (targetInfo.exists() && targetBaseline_.isEmpty()) {
     transferError("WRITE_FAILED", "Cannot inspect target", version.relativePath, transfer);
     return;
@@ -875,10 +916,13 @@ void IndexExchange::receiveFileEnd(const QJsonObject &object) {
   else {
     LocalIndex index(profileDirectory_);
     auto result = index.open();
-    if (result.ok()) result = index.markPending(version);
+    if (result.ok() && !incomingArchiveOnly_)
+      result = index.archiveCurrent(version.folderId, version.relativePath);
+    if (result.ok() && !incomingArchiveOnly_) result = index.markPending(version);
     if (result.ok() && !incoming_->commit()) result = error("WRITE_FAILED", incoming_->errorString());
-    if (result.ok()) result = index.recordAccepted(version);
-    if (result.ok()) result = index.clearPending(version.versionId);
+    if (result.ok()) result = incomingArchiveOnly_ ? index.recordArchived(version)
+                                                    : index.recordAccepted(version);
+    if (result.ok() && !incomingArchiveOnly_) result = index.clearPending(version.versionId);
     if (!result.ok()) { code = result.code; message = result.message; }
   }
   if (!code.isEmpty()) {
@@ -923,22 +967,38 @@ void IndexExchange::finishIfReady() {
       !requestedPath_.isEmpty() || incoming_ || !outgoingId_.isNull()) return;
   QSqlQuery query(db_);
   if (!query.exec("SELECT 1 FROM pending_requests LIMIT 1") || query.next()) return;
+  const int conflicts = conflictCount();
   if (!localComplete_) {
     localComplete_ = true;
     transport_->send(session_.peerId,
         {network::MessageType::SyncComplete,
          json({{"folder_id", id(session_.folderId)},
-               {"outcome", failedCount_ ? "partial" : "complete"},
-               {"failed_count", QString::number(failedCount_)}})});
+               {"outcome", failedCount_ || conflicts ? "partial" : "complete"},
+               {"failed_count", QString::number(failedCount_ + conflicts)}})});
   }
   if (!remoteComplete_ || finalReported_) return;
   finalReported_ = true;
   const bool partial = failedCount_ || remoteFailedCount_;
-  emit statusChanged({partial ? SyncPhase::Error : SyncPhase::Complete,
+  emit statusChanged({conflicts ? SyncPhase::Conflict : partial ? SyncPhase::Error : SyncPhase::Complete,
                       session_.folderId, {}, 0, 0,
-                      partial ? "PARTIAL" : "",
-                      partial ? QString("%1 file transfers failed").arg(failedCount_ + remoteFailedCount_)
-                                   : "Folder synchronized"});
+                      conflicts ? "CONFLICT" : partial ? "PARTIAL" : "",
+                      conflicts ? QString("%1 unresolved file conflicts").arg(conflicts)
+                                : partial ? QString("%1 file transfers failed").arg(failedCount_ + remoteFailedCount_)
+                                          : "Folder synchronized"});
+}
+
+int IndexExchange::conflictCount() const {
+  LocalIndex index(profileDirectory_);
+  if (!index.open().ok()) return 0;
+  const auto entries = index.versions(session_.folderId);
+  if (!entries.ok()) return 0;
+  QHash<QString, QSet<QByteArray>> hashes;
+  for (const auto &version : *entries.value)
+    hashes[version.relativePath].insert(version.sha256);
+  int count = 0;
+  for (auto it = hashes.cbegin(); it != hashes.cend(); ++it)
+    if (it.value().size() > 1) ++count;
+  return count;
 }
 
 void IndexExchange::fail(const QString &code, const QString &message) {
@@ -968,8 +1028,16 @@ void IndexExchange::clear() {
   }
 }
 
-OperationResult IndexExchange::resolveConflict(const QUuid &, const QString &,
-                                                const QUuid &) {
-  return error("UNSUPPORTED_MESSAGE", "Conflict resolution is not implemented");
+OperationResult IndexExchange::resolveConflict(const QUuid &folder, const QString &path,
+                                                const QUuid &chosen) {
+  if (session_.active && !finalReported_)
+    return error("TRANSFER_STATE", "Wait for the current exchange to finish");
+  LocalIndex index(profileDirectory_);
+  auto result = index.open();
+  if (result.ok()) result = index.resolveConflict(folder, path, chosen);
+  if (result.ok())
+    emit statusChanged({SyncPhase::Complete, folder, path, 0, 0, {},
+                        "Conflict resolved; synchronize to share the choice"});
+  return result;
 }
 } // namespace cloudya

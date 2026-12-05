@@ -8,6 +8,7 @@
 #include <QFrame>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -177,10 +178,13 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
   scanButton_->setObjectName("scanButton");
   syncButton_ = new QPushButton(tr("Sync now"), folderCard);
   syncButton_->setObjectName("syncButton");
+  resolveButton_ = new QPushButton(tr("Resolve conflicts"), folderCard);
+  resolveButton_->setObjectName("resolveConflictsButton");
   auto *folderActions = new QHBoxLayout;
   folderActions->setSpacing(10);
   folderActions->addWidget(scanButton_);
   folderActions->addWidget(syncButton_);
+  folderActions->addWidget(resolveButton_);
   folderActions->addStretch();
   folderLayout->addWidget(folderEyebrow);
   folderLayout->addWidget(folderTitle_);
@@ -286,6 +290,7 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
           &MainWindow::selectFolder);
   connect(scanButton_, &QPushButton::clicked, this, [this] { scanFolder(); });
   connect(syncButton_, &QPushButton::clicked, this, &MainWindow::syncFolder);
+  connect(resolveButton_, &QPushButton::clicked, this, &MainWindow::resolveConflicts);
   connect(&exchange_, &cloudya::IndexExchange::statusChanged, this,
           &MainWindow::setSyncStatus);
   connect(&exchange_, &cloudya::IndexExchange::invitationReceived, this,
@@ -564,6 +569,7 @@ void MainWindow::selectFolder(int row) {
 void MainWindow::updateActions() {
   scanButton_->setEnabled(!folderId_.isNull() && !busy_);
   syncButton_->setEnabled(!folderId_.isNull() && !busy_);
+  resolveButton_->setEnabled(!folderId_.isNull() && !busy_);
   const bool selectedPeer =
       !QUuid(peerList_->currentData().toString()).isNull();
   grantButton_->setEnabled(!folderId_.isNull() && selectedPeer);
@@ -775,4 +781,53 @@ void MainWindow::syncFolder() {
   if (!result.ok())
     setSyncStatus({cloudya::SyncPhase::Error, folderId_, {}, 0, 0,
                    result.code, result.message});
+}
+
+void MainWindow::resolveConflicts() {
+  cloudya::LocalIndex index(profileDirectory_);
+  auto result = index.open();
+  if (!result.ok()) {
+    setSyncStatus({cloudya::SyncPhase::Error, folderId_, {}, 0, 0,
+                   result.code, result.message});
+    return;
+  }
+  const auto entries = index.versions(folderId_);
+  if (!entries.ok()) {
+    setSyncStatus({cloudya::SyncPhase::Error, folderId_, {}, 0, 0,
+                   entries.result.code, entries.result.message});
+    return;
+  }
+  QHash<QString, QVector<cloudya::FileVersion>> paths;
+  for (const auto &version : *entries.value) paths[version.relativePath].append(version);
+  QStringList conflicts;
+  for (auto it = paths.cbegin(); it != paths.cend(); ++it) {
+    QSet<QByteArray> hashes;
+    for (const auto &version : it.value()) hashes.insert(version.sha256);
+    if (hashes.size() > 1) conflicts.append(it.key());
+  }
+  conflicts.sort();
+  if (conflicts.isEmpty()) {
+    setSyncStatus({cloudya::SyncPhase::Complete, folderId_, {}, 0, 0, {},
+                   tr("No conflicts in this folder.")});
+    return;
+  }
+  bool accepted = false;
+  const auto path = QInputDialog::getItem(this, tr("Resolve conflict"),
+      tr("Choose a file"), conflicts, 0, false, &accepted);
+  if (!accepted || path.isEmpty()) return;
+  QStringList labels;
+  const auto versions = paths.value(path);
+  for (const auto &version : versions)
+    labels.append(version.versionId.toString(QUuid::WithoutBraces) + "  SHA-256 " +
+                  QString::fromLatin1(version.sha256.toHex()) + "\n" +
+                  index.contentPath(version));
+  const auto label = QInputDialog::getItem(this, tr("Choose final version"),
+      tr("Both copies remain available at these paths. Choose the content to keep:"),
+      labels, 0, false, &accepted);
+  if (!accepted || label.isEmpty()) return;
+  const int selected = labels.indexOf(label);
+  if (selected < 0) return;
+  result = exchange_.resolveConflict(folderId_, path, versions.at(selected).versionId);
+  if (!result.ok()) setSyncStatus({cloudya::SyncPhase::Error, folderId_, path,
+                                   0, 0, result.code, result.message});
 }

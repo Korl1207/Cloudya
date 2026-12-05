@@ -52,17 +52,20 @@ private slots:
     IndexExchange b(bProfile, &bSecurity, &bTransport);
     int aFinished = 0, bFinished = 0, bPlans = 0, aRequests = 0;
     int aComplete = 0, bComplete = 0;
+    int aConflictDone = 0, bConflictDone = 0;
     QObject::connect(&a, &IndexExchange::statusChanged, &a,
                      [&](const SyncStatus &status) {
                        if (status.phase == SyncPhase::Complete) ++aComplete;
+                       if (status.phase == SyncPhase::Conflict && status.relativePath.isEmpty()) ++aConflictDone;
                      });
     QObject::connect(&b, &IndexExchange::statusChanged, &b,
                      [&](const SyncStatus &status) {
                        if (status.phase == SyncPhase::Complete) ++bComplete;
+                       if (status.phase == SyncPhase::Conflict && status.relativePath.isEmpty()) ++bConflictDone;
                      });
     QObject::connect(&a, &IndexExchange::exchangeFinished, &a,
                      [&](const QUuid &, const QUuid &, int count) {
-                       QCOMPARE(count, 0); ++aFinished;
+                       Q_UNUSED(count); ++aFinished;
                      });
     QObject::connect(&b, &IndexExchange::exchangeFinished, &b,
                      [&](const QUuid &, const QUuid &, int count) {
@@ -178,6 +181,68 @@ private slots:
       QFile target(QDir(bRoot).filePath("large.bin"));
       return target.open(QIODevice::ReadOnly) && target.readAll() == "local edit";
     }(), 5000);
+
+    // Both devices now edit the same baseline independently while disconnected.
+    QVERIFY(a.start(folder, bSecurity.deviceId()).ok());
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+      const auto left = aIndex.versions(folder);
+      const auto right = bIndex.versions(folder);
+      if (!left.ok() || !right.ok()) return false;
+      int leftCount = 0;
+      int rightCount = 0;
+      for (const auto &v : *left.value) if (v.relativePath == "large.bin") ++leftCount;
+      for (const auto &v : *right.value) if (v.relativePath == "large.bin") ++rightCount;
+      return leftCount == 2 && rightCount == 2;
+    }(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(aConflictDone > 0 && bConflictDone > 0, 5000);
+    const auto left = aIndex.versions(folder);
+    const auto right = bIndex.versions(folder);
+    QVERIFY(left.ok()); QVERIFY(right.ok());
+    QVector<FileVersion> leftConflict, rightConflict;
+    for (const auto &v : *left.value) if (v.relativePath == "large.bin") leftConflict.append(v);
+    for (const auto &v : *right.value) if (v.relativePath == "large.bin") rightConflict.append(v);
+    QCOMPARE(leftConflict.size(), 2);
+    QCOMPARE(rightConflict.size(), 2);
+    QCOMPARE(leftConflict.at(0).versionId, rightConflict.at(0).versionId);
+    QCOMPARE(leftConflict.at(1).versionId, rightConflict.at(1).versionId);
+    for (const auto &version : leftConflict) {
+      QFile aCopy(aIndex.contentPath(version));
+      QFile bCopy(bIndex.contentPath(version));
+      QVERIFY(aCopy.open(QIODevice::ReadOnly));
+      QVERIFY(bCopy.open(QIODevice::ReadOnly));
+      QCOMPARE(aCopy.readAll(), bCopy.readAll());
+    }
+    const auto chosen = leftConflict.at(0);
+    QVERIFY(a.resolveConflict(folder, "large.bin", chosen.versionId).ok());
+    QVERIFY(a.start(folder, bSecurity.deviceId()).ok());
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+      QFile aFile(QDir(aRoot).filePath("large.bin"));
+      QFile bFile(QDir(bRoot).filePath("large.bin"));
+      return aFile.open(QIODevice::ReadOnly) && bFile.open(QIODevice::ReadOnly) &&
+             aFile.readAll() == bFile.readAll();
+    }(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+      const auto aVersions = aIndex.versions(folder);
+      const auto bVersions = bIndex.versions(folder);
+      if (!aVersions.ok() || !bVersions.ok()) return false;
+      QVector<QUuid> aIds;
+      QVector<QUuid> bIds;
+      for (const auto &v : *aVersions.value) {
+        if (v.relativePath != "large.bin") continue;
+        if (v.sha256 != chosen.sha256) return false;
+        aIds.append(v.versionId);
+      }
+      for (const auto &v : *bVersions.value) {
+        if (v.relativePath != "large.bin") continue;
+        if (v.sha256 != chosen.sha256) return false;
+        bIds.append(v.versionId);
+      }
+      return aIds.size() >= 1 && aIds == bIds;
+    }(), 10000);
+    const int beforeRepeat = bFinished;
+    QVERIFY(b.start(folder, aSecurity.deviceId()).ok());
+    QTRY_VERIFY_WITH_TIMEOUT(bFinished > beforeRepeat, 5000);
+    QCOMPARE(bPlans, 0);
   }
 };
 
