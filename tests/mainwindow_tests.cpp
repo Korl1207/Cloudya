@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 #include "storage/local_index.h"
 
+#include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QLabel>
@@ -61,6 +62,13 @@ private slots:
     QVERIFY(temp.isValid());
     const auto root = temp.filePath("root");
     QVERIFY(QDir().mkpath(root));
+    cloudya::ProfileSecurity local(temp.filePath("profile"));
+    cloudya::ProfileSecurity peer(temp.filePath("peer"));
+    QVERIFY(local.open().ok());
+    QVERIFY(peer.open().ok());
+    QVERIFY(
+        local.trustCertificate(peer.certificate().toPem(), peer.fingerprint())
+            .ok());
     MainWindow window(temp.filePath("profile"));
     auto *status = window.findChild<QLabel *>("syncStatus");
     auto *sync = window.findChild<QPushButton *>("syncButton");
@@ -102,6 +110,18 @@ private slots:
   void connectionReportsTransportEvents() {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
+    cloudya::ProfileSecurity peerSecurity(temp.filePath("peer"));
+    cloudya::ProfileSecurity localSecurity(temp.filePath("profile"));
+    QVERIFY(peerSecurity.open().ok());
+    QVERIFY(localSecurity.open().ok());
+    QVERIFY(peerSecurity
+                .trustCertificate(localSecurity.certificate().toPem(),
+                                  localSecurity.fingerprint())
+                .ok());
+    QVERIFY(localSecurity
+                .trustCertificate(peerSecurity.certificate().toPem(),
+                                  peerSecurity.fingerprint())
+                .ok());
     MainWindow peer(temp.filePath("peer"));
     auto *listenLabel = peer.findChild<QLabel *>("listenPortLabel");
     QVERIFY(listenLabel);
@@ -116,6 +136,7 @@ private slots:
     QVERIFY(status);
     QVERIFY(endpoint);
     QVERIFY(button);
+    QCOMPARE(window.findChild<QComboBox *>("peerList")->count(), 1);
     endpoint->setText(QString("127.0.0.1:%1").arg(port));
     button->click();
     QVERIFY(status->text().contains("Connecting"));
