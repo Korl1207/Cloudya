@@ -29,11 +29,6 @@ bool needsFolder(MessageType type) {
   }
 }
 
-bool unsupportedTransfer(MessageType type) {
-  return type == MessageType::FileChunk || type == MessageType::FileEnd ||
-         type == MessageType::FileStored;
-}
-
 bool expectedError(QSslError::SslError error) {
   switch (error) {
   case QSslError::SelfSignedCertificate:
@@ -288,10 +283,6 @@ void TlsPeerTransport::consume(Session *session) {
         close(session, "Duplicate protocol greeting");
         return;
       }
-      if (unsupportedTransfer(frame.type)) {
-        close(session, "File transfer is not available");
-        return;
-      }
       QUuid folderId;
       if (!allowed(session->peerId, frame, &folderId)) {
         write(session,
@@ -320,8 +311,6 @@ OperationResult TlsPeerTransport::send(const QUuid &peerId,
     close(session, "Peer certificate is no longer trusted");
     return failure("UNKNOWN_DEVICE", "Peer certificate is no longer trusted");
   }
-  if (unsupportedTransfer(frame.type))
-    return failure("UNSUPPORTED_MESSAGE", "File transfer is not available");
   if (!allowed(peerId, frame))
     return failure("ACCESS_DENIED", "Folder access is not granted");
   return write(session, frame);

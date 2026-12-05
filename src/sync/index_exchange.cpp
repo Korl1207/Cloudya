@@ -4,6 +4,8 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QCryptographicHash>
 #include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -114,6 +116,34 @@ bool dominates(const QHash<QUuid, quint64> &a,
     if (a.value(key) > b.value(key)) greater = true;
   }
   return greater;
+}
+QByteArray digest(const QString &path) {
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly)) return {};
+  QCryptographicHash hash(QCryptographicHash::Sha256);
+  while (!file.atEnd()) {
+    const auto bytes = file.read(1024 * 1024);
+    if (bytes.isEmpty() && file.error() != QFileDevice::NoError) return {};
+    hash.addData(bytes);
+  }
+  return hash.result();
+}
+bool safeTarget(const QString &root, const QString &path) {
+  const QFileInfo rootInfo(root);
+  if (!rootInfo.isDir() || rootInfo.isSymbolicLink() ||
+      rootInfo.canonicalFilePath() != root) return false;
+  QString current = root;
+  for (const auto &part : path.split('/')) {
+    current = QDir(current).filePath(part);
+    const QFileInfo info(current);
+    if (info.isSymbolicLink()
+#ifdef Q_OS_WIN
+        || info.isJunction()
+#endif
+        ) return false;
+    if (info.exists() && !info.isFile() && !info.isDir()) return false;
+  }
+  return true;
 }
 } // namespace
 
@@ -366,6 +396,11 @@ void IndexExchange::sendNextPage() {
 }
 
 void IndexExchange::receive(const QUuid &peerId, const network::Frame &frame) {
+  if (frame.type == network::MessageType::FileChunk) {
+    if (session_.active && session_.peerId == peerId) receiveChunk(frame.payload);
+    else fail("TRANSFER_STATE", "Unexpected file chunk");
+    return;
+  }
   const auto opened = open();
   if (!opened.ok()) { fail(opened.code, opened.message); return; }
   if (frame.payload.size() > kMaxMetadataBytes) {
@@ -386,6 +421,26 @@ void IndexExchange::receive(const QUuid &peerId, const network::Frame &frame) {
     emit statusChanged({SyncPhase::Error, session_.folderId,
                         object.value("relative_path").toString(), 0, 0,
                         code, message});
+    if (!requestedPath_.isEmpty() &&
+        object.value("relative_path").toString() == requestedPath_) {
+      requestedPath_.clear(); requestedVersion_ = {};
+      ++failedCount_;
+      QTimer::singleShot(0, this, &IndexExchange::sendNextRequest);
+    }
+    if (!outgoingId_.isNull() &&
+        QUuid(object.value("transfer_id").toString()) == outgoingId_) {
+      outgoing_.close(); outgoingId_ = {}; awaitingStored_ = false;
+    }
+    finishIfReady();
+    return;
+  }
+  if (frame.type == network::MessageType::FileEnd ||
+      frame.type == network::MessageType::FileStored) {
+    if (!session_.active || session_.peerId != peerId) {
+      fail("TRANSFER_STATE", "Unexpected transfer message"); return;
+    }
+    if (frame.type == network::MessageType::FileEnd) receiveFileEnd(object);
+    else receiveStored(object);
     return;
   }
   QUuid folder;
@@ -449,6 +504,17 @@ void IndexExchange::receive(const QUuid &peerId, const network::Frame &frame) {
   if (frame.type == network::MessageType::IndexPage) receivePage(object);
   else if (frame.type == network::MessageType::IndexEnd) receiveEnd(object);
   else if (frame.type == network::MessageType::FileRequest) receiveRequest(object);
+  else if (frame.type == network::MessageType::FileBegin) receiveBegin(object);
+  else if (frame.type == network::MessageType::SyncComplete) {
+    const auto outcome = object.value("outcome").toString();
+    if (!number(object.value("failed_count"), &remoteFailedCount_) ||
+        (outcome != "complete" && outcome != "partial") ||
+        (outcome == "complete" && remoteFailedCount_ != 0)) {
+      fail("INVALID_MESSAGE", "Invalid SyncComplete"); return;
+    }
+    remoteComplete_ = true;
+    finishIfReady();
+  }
 }
 
 void IndexExchange::receivePage(const QJsonObject &object) {
@@ -519,6 +585,7 @@ void IndexExchange::plan() {
     bool haveBytes = false;
     bool dominated = false;
     bool mismatch = false;
+    bool concurrent = false;
     while (local.next()) {
       const auto existing = dbVersion(local, session_.folderId);
       if (existing.versionId == candidate.versionId &&
@@ -529,9 +596,20 @@ void IndexExchange::plan() {
           existing.vector == candidate.vector) mismatch = true;
       if (existing.sha256 != candidate.sha256 &&
           dominates(existing.vector, candidate.vector)) dominated = true;
+      if (existing.sha256 != candidate.sha256 &&
+          !dominates(existing.vector, candidate.vector) &&
+          !dominates(candidate.vector, existing.vector) &&
+          existing.vector != candidate.vector) concurrent = true;
     }
     if (mismatch) {
       fail("VERSION_MISMATCH", candidate.relativePath); return;
+    }
+    if (concurrent) {
+      ++failedCount_;
+      emit statusChanged({SyncPhase::Conflict, session_.folderId,
+                          candidate.relativePath, 0, 0, "CONFLICT",
+                          "Concurrent versions need conflict resolution"});
+      continue;
     }
     if (!haveBytes && !dominated &&
         candidate.availability == ContentAvailability::Available) {
@@ -547,21 +625,19 @@ void IndexExchange::plan() {
   const auto peer = session_.peerId;
   const auto folder = session_.folderId;
   session_.planned = true;
-  emit statusChanged({SyncPhase::Complete, folder, {}, 0, 0, {},
-                      QString("Index exchange complete; %1 file transfers requested. "
-                              "File transfer is not available yet")
-                          .arg(requests)});
+  emit statusChanged({SyncPhase::Syncing, folder, {}, 0, 0, {},
+                      QString("Index exchange complete; %1 files requested").arg(requests)});
   emit exchangeFinished(peer, folder, requests);
   QTimer::singleShot(0, this, &IndexExchange::sendNextRequest);
 }
 
 void IndexExchange::sendNextRequest() {
-  if (!session_.active || !session_.planned) return;
+  if (!session_.active || !session_.planned || !requestedPath_.isEmpty()) return;
   QSqlQuery query(db_);
   if (!query.exec("SELECT path,version_id FROM pending_requests ORDER BY CAST(path AS BLOB),version_id LIMIT 1")) {
     fail("DATABASE", query.lastError().text()); return;
   }
-  if (!query.next()) return;
+  if (!query.next()) { finishIfReady(); return; }
   const QString path = query.value(0).toString();
   const QString version = query.value(1).toString();
   const auto result = transport_->send(session_.peerId,
@@ -572,12 +648,13 @@ void IndexExchange::sendNextRequest() {
     QTimer::singleShot(20, this, &IndexExchange::sendNextRequest); return;
   }
   if (!result.ok()) { fail(result.code, result.message); return; }
+  requestedPath_ = path;
+  requestedVersion_ = QUuid(version);
   QSqlQuery remove(db_);
   remove.prepare("DELETE FROM pending_requests WHERE path=? AND version_id=?");
   remove.addBindValue(path);
   remove.addBindValue(version);
   if (!remove.exec()) { fail("DATABASE", remove.lastError().text()); return; }
-  QTimer::singleShot(0, this, &IndexExchange::sendNextRequest);
 }
 
 void IndexExchange::receiveRequest(const QJsonObject &object) {
@@ -592,11 +669,11 @@ void IndexExchange::receiveRequest(const QJsonObject &object) {
   }
   const auto path = pathValue.toString();
   QSqlQuery query(db_);
-  query.prepare("SELECT available FROM local_snapshot WHERE path=? AND version_id=?");
+  query.prepare("SELECT path,version_id,size,sha,vector,available FROM local_snapshot WHERE path=? AND version_id=?");
   query.addBindValue(path);
   query.addBindValue(id(version));
   if (!query.exec()) { fail("DATABASE", query.lastError().text()); return; }
-  if (!query.next() || !query.value(0).toBool()) {
+  if (!query.next() || !query.value(5).toBool()) {
     transport_->send(session_.peerId,
       {network::MessageType::Error,
        json({{"code", "CONTENT_UNAVAILABLE"},
@@ -605,7 +682,263 @@ void IndexExchange::receiveRequest(const QJsonObject &object) {
              {"relative_path", path}})});
     return;
   }
+  if (!outgoingId_.isNull()) {
+    transferError("TRANSFER_STATE", "Another file is being sent", path);
+    return;
+  }
+  outgoingVersion_ = dbVersion(query, session_.folderId);
+  const auto name = QDir(rootFor(session_.folderId)).filePath(path);
+  if (!safeTarget(rootFor(session_.folderId), path) ||
+      digest(name) != outgoingVersion_.sha256) {
+    transferError("CONTENT_UNAVAILABLE", "Source changed since index scan", path);
+    return;
+  }
+  outgoing_.setFileName(name);
+  if (!outgoing_.open(QIODevice::ReadOnly)) {
+    transferError("CONTENT_UNAVAILABLE", outgoing_.errorString(), path);
+    return;
+  }
+  outgoingId_ = QUuid::createUuid();
+  outgoingOffset_ = 0;
+  const auto result = transport_->send(session_.peerId,
+      {network::MessageType::FileBegin,
+       json({{"transfer_id", id(outgoingId_)}, {"folder_id", id(session_.folderId)},
+             {"relative_path", path}, {"version_id", id(version)},
+             {"size", QString::number(outgoingVersion_.size)},
+             {"sha256", QString::fromLatin1(outgoingVersion_.sha256.toHex())},
+             {"vector", vectorObject(outgoingVersion_.vector)}})});
+  if (!result.ok()) {
+    outgoing_.close(); outgoingId_ = {};
+    transferError(result.code, result.message, path);
+    return;
+  }
   emit fileRequested(session_.peerId, session_.folderId, path, version);
+  QTimer::singleShot(0, this, &IndexExchange::sendChunk);
+}
+
+void IndexExchange::sendChunk() {
+  if (outgoingId_.isNull() || awaitingStored_ || !session_.active) return;
+  if (outgoingOffset_ == outgoingVersion_.size) {
+    outgoing_.close();
+    const auto result = transport_->send(session_.peerId,
+        {network::MessageType::FileEnd, json({{"transfer_id", id(outgoingId_)}})});
+    if (result.code == "WRITE_QUEUE_FULL") {
+      QTimer::singleShot(20, this, &IndexExchange::sendChunk); return;
+    }
+    if (!result.ok()) {
+      transferError(result.code, result.message, outgoingVersion_.relativePath, outgoingId_);
+      outgoingId_ = {}; return;
+    }
+    awaitingStored_ = true;
+    return;
+  }
+  const auto bytes = outgoing_.read(qint64(qMin(quint64(65536), outgoingVersion_.size - outgoingOffset_)));
+  if (bytes.isEmpty()) {
+    transferError("CONTENT_UNAVAILABLE", "Source read failed", outgoingVersion_.relativePath, outgoingId_);
+    outgoing_.close(); outgoingId_ = {}; return;
+  }
+  QByteArray payload = outgoingId_.toRfc4122();
+  for (int shift = 56; shift >= 0; shift -= 8)
+    payload.append(char(outgoingOffset_ >> shift));
+  payload.append(bytes);
+  const auto result = transport_->send(session_.peerId,
+      {network::MessageType::FileChunk, payload});
+  if (result.code == "WRITE_QUEUE_FULL") {
+    outgoing_.seek(qint64(outgoingOffset_));
+    QTimer::singleShot(20, this, &IndexExchange::sendChunk); return;
+  }
+  if (!result.ok()) {
+    transferError(result.code, result.message, outgoingVersion_.relativePath, outgoingId_);
+    outgoing_.close(); outgoingId_ = {}; return;
+  }
+  outgoingOffset_ += quint64(bytes.size());
+  emit statusChanged({SyncPhase::Syncing, session_.folderId, outgoingVersion_.relativePath,
+                      outgoingOffset_, outgoingVersion_.size, {}, "Sending"});
+  QTimer::singleShot(0, this, &IndexExchange::sendChunk);
+}
+
+void IndexExchange::receiveBegin(const QJsonObject &object) {
+  QUuid transfer;
+  FileVersion version;
+  const auto fields = object;
+  if (!session_.planned || !requestedPath_.size() || incoming_ ||
+      !uuid(fields.value("transfer_id"), &transfer) ||
+      !parseEntry(QJsonObject{{"relative_path", fields.value("relative_path")},
+                              {"version_id", fields.value("version_id")},
+                              {"size", fields.value("size")},
+                              {"sha256", fields.value("sha256")},
+                              {"vector", fields.value("vector")},
+                              {"available", true}}, session_.folderId, &version) ||
+      version.relativePath != requestedPath_ || version.versionId != requestedVersion_) {
+    fail("TRANSFER_STATE", "Unexpected FileBegin"); return;
+  }
+  if (version.size > quint64(std::numeric_limits<qint64>::max())) {
+    transferError("INVALID_MESSAGE", "File size exceeds local file limit",
+                  version.relativePath, transfer);
+    return;
+  }
+  QSqlQuery snapshot(db_);
+  snapshot.prepare("SELECT size,sha FROM remote_snapshot WHERE path=? AND version_id=? AND available=1");
+  snapshot.addBindValue(version.relativePath);
+  snapshot.addBindValue(id(version.versionId));
+  if (!snapshot.exec() || !snapshot.next() ||
+      snapshot.value(0).toULongLong() != version.size ||
+      snapshot.value(1).toByteArray() != version.sha256) {
+    transferError("VERSION_MISMATCH", "Transfer differs from index", version.relativePath, transfer);
+    return;
+  }
+  QSqlQuery vectorQuery(db_);
+  vectorQuery.prepare("SELECT vector FROM remote_snapshot WHERE path=? AND version_id=?");
+  vectorQuery.addBindValue(version.relativePath);
+  vectorQuery.addBindValue(id(version.versionId));
+  if (!vectorQuery.exec() || !vectorQuery.next() ||
+      QJsonDocument::fromJson(vectorQuery.value(0).toByteArray()).object() !=
+          vectorObject(version.vector)) {
+    transferError("VERSION_MISMATCH", "Transfer vector differs from index", version.relativePath, transfer);
+    return;
+  }
+  const auto root = rootFor(session_.folderId);
+  if (!safeTarget(root, version.relativePath)) {
+    transferError("INVALID_PATH", "Target contains redirected component", version.relativePath, transfer);
+    return;
+  }
+  const auto target = QDir(root).filePath(version.relativePath);
+  const QFileInfo targetInfo(target);
+  targetBaseline_ = targetInfo.exists() ? digest(target) : QByteArray{};
+  if (targetInfo.exists() && targetBaseline_.isEmpty()) {
+    transferError("WRITE_FAILED", "Cannot inspect target", version.relativePath, transfer);
+    return;
+  }
+  if (!QDir().mkpath(QFileInfo(target).absolutePath())) {
+    transferError("WRITE_FAILED", "Cannot create target directory", version.relativePath, transfer);
+    return;
+  }
+  incoming_ = std::make_unique<QSaveFile>(target);
+  if (!incoming_->open(QIODevice::WriteOnly)) {
+    const auto message = incoming_->errorString(); incoming_.reset();
+    transferError("WRITE_FAILED", message, version.relativePath, transfer);
+    return;
+  }
+  incomingHash_ = std::make_unique<QCryptographicHash>(QCryptographicHash::Sha256);
+  incomingVersion_ = version;
+  incomingId_ = transfer;
+  incomingOffset_ = 0;
+  emit statusChanged({SyncPhase::Syncing, session_.folderId, version.relativePath,
+                      0, version.size, {}, "Receiving"});
+}
+
+void IndexExchange::receiveChunk(const QByteArray &payload) {
+  if (payload.size() >= 16 && QUuid::fromRfc4122(payload.left(16)) == rejectedId_)
+    return;
+  if (!incoming_ || payload.size() < 25 || payload.size() > 65560 ||
+      QUuid::fromRfc4122(payload.left(16)) != incomingId_) {
+    fail("TRANSFER_STATE", "Unexpected FileChunk"); return;
+  }
+  quint64 offset = 0;
+  for (int i = 16; i < 24; ++i) offset = (offset << 8) | quint8(payload.at(i));
+  const auto bytes = payload.mid(24);
+  if (offset != incomingOffset_ || quint64(bytes.size()) > incomingVersion_.size - incomingOffset_) {
+    transferError("TRANSFER_STATE", "Wrong file chunk offset or size", incomingVersion_.relativePath, incomingId_);
+    rejectedId_ = incomingId_;
+    incoming_->cancelWriting(); incoming_.reset(); incomingId_ = {};
+    return;
+  }
+  if (incoming_->write(bytes) != bytes.size()) {
+    transferError("WRITE_FAILED", incoming_->errorString(), incomingVersion_.relativePath, incomingId_);
+    rejectedId_ = incomingId_;
+    incoming_->cancelWriting(); incoming_.reset(); incomingId_ = {};
+    return;
+  }
+  incomingHash_->addData(bytes);
+  incomingOffset_ += quint64(bytes.size());
+  emit statusChanged({SyncPhase::Syncing, session_.folderId, incomingVersion_.relativePath,
+                      incomingOffset_, incomingVersion_.size, {}, "Receiving"});
+}
+
+void IndexExchange::receiveFileEnd(const QJsonObject &object) {
+  QUuid transfer;
+  if (uuid(object.value("transfer_id"), &transfer) && transfer == rejectedId_) {
+    rejectedId_ = {};
+    return;
+  }
+  if (!incoming_ || !uuid(object.value("transfer_id"), &transfer) || transfer != incomingId_) {
+    fail("TRANSFER_STATE", "Unexpected FileEnd"); return;
+  }
+  const auto version = incomingVersion_;
+  const auto target = QDir(rootFor(version.folderId)).filePath(version.relativePath);
+  const auto current = QFileInfo::exists(target) ? digest(target) : QByteArray{};
+  QString code, message;
+  if (incomingOffset_ != version.size || incomingHash_->result() != version.sha256)
+    { code = "HASH_MISMATCH"; message = "Received size or SHA-256 differs"; }
+  else if (current != targetBaseline_ || !safeTarget(rootFor(version.folderId), version.relativePath))
+    { code = "VERSION_MISMATCH"; message = "Target changed during transfer"; }
+  else {
+    LocalIndex index(profileDirectory_);
+    auto result = index.open();
+    if (result.ok()) result = index.markPending(version);
+    if (result.ok() && !incoming_->commit()) result = error("WRITE_FAILED", incoming_->errorString());
+    if (result.ok()) result = index.recordAccepted(version);
+    if (result.ok()) result = index.clearPending(version.versionId);
+    if (!result.ok()) { code = result.code; message = result.message; }
+  }
+  if (!code.isEmpty()) {
+    incoming_->cancelWriting();
+    transferError(code, message, version.relativePath, transfer);
+  } else {
+    transport_->send(session_.peerId,
+      {network::MessageType::FileStored,
+       json({{"transfer_id", id(transfer)}, {"version_id", id(version.versionId)}})});
+    requestedPath_.clear(); requestedVersion_ = {};
+  }
+  incoming_.reset(); incomingHash_.reset(); incomingId_ = {};
+  QTimer::singleShot(0, this, &IndexExchange::sendNextRequest);
+}
+
+void IndexExchange::receiveStored(const QJsonObject &object) {
+  QUuid transfer, version;
+  if (!awaitingStored_ || !uuid(object.value("transfer_id"), &transfer) ||
+      !uuid(object.value("version_id"), &version) || transfer != outgoingId_ ||
+      version != outgoingVersion_.versionId) {
+    fail("TRANSFER_STATE", "Unexpected FileStored"); return;
+  }
+  outgoingId_ = {}; awaitingStored_ = false;
+  finishIfReady();
+}
+
+void IndexExchange::transferError(const QString &code, const QString &message,
+                                  const QString &path, const QUuid &transferId) {
+  QJsonObject object{{"code", code}, {"message", message.left(256)},
+                     {"folder_id", id(session_.folderId)}, {"relative_path", path}};
+  if (!transferId.isNull()) object.insert("transfer_id", id(transferId));
+  if (!transferId.isNull() && !incoming_) rejectedId_ = transferId;
+  transport_->send(session_.peerId, {network::MessageType::Error, json(object)});
+  emit statusChanged({SyncPhase::Error, session_.folderId, path, 0, 0, code, message});
+  ++failedCount_;
+  if (path == requestedPath_) { requestedPath_.clear(); requestedVersion_ = {}; }
+  finishIfReady();
+}
+
+void IndexExchange::finishIfReady() {
+  if (!session_.active || !session_.planned ||
+      !requestedPath_.isEmpty() || incoming_ || !outgoingId_.isNull()) return;
+  QSqlQuery query(db_);
+  if (!query.exec("SELECT 1 FROM pending_requests LIMIT 1") || query.next()) return;
+  if (!localComplete_) {
+    localComplete_ = true;
+    transport_->send(session_.peerId,
+        {network::MessageType::SyncComplete,
+         json({{"folder_id", id(session_.folderId)},
+               {"outcome", failedCount_ ? "partial" : "complete"},
+               {"failed_count", QString::number(failedCount_)}})});
+  }
+  if (!remoteComplete_ || finalReported_) return;
+  finalReported_ = true;
+  const bool partial = failedCount_ || remoteFailedCount_;
+  emit statusChanged({partial ? SyncPhase::Error : SyncPhase::Complete,
+                      session_.folderId, {}, 0, 0,
+                      partial ? "PARTIAL" : "",
+                      partial ? QString("%1 file transfers failed").arg(failedCount_ + remoteFailedCount_)
+                                   : "Folder synchronized"});
 }
 
 void IndexExchange::fail(const QString &code, const QString &message) {
@@ -617,6 +950,13 @@ void IndexExchange::fail(const QString &code, const QString &message) {
 }
 
 void IndexExchange::clear() {
+  outgoing_.close(); outgoingId_ = {}; awaitingStored_ = false;
+  if (incoming_) incoming_->cancelWriting();
+  incoming_.reset(); incomingHash_.reset(); incomingId_ = {};
+  requestedPath_.clear(); requestedVersion_ = {};
+  failedCount_ = 0; remoteFailedCount_ = 0;
+  remoteComplete_ = false; localComplete_ = false;
+  finalReported_ = false; rejectedId_ = {};
   session_ = Session{};
   pendingInvitePeer_ = {};
   pendingInviteFolder_ = {};

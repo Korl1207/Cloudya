@@ -146,6 +146,8 @@ private slots:
         QCOMPARE(index.scan(folder).value->changed, 0);
         QCOMPARE(index.versions(folder).value->first().availability, ContentAvailability::Missing);
         put(root + "/file", "content");
+        QVERIFY(index.recordAccepted(original).ok());
+        QCOMPARE(index.versions(folder).value->first().availability, ContentAvailability::Available);
         QCOMPARE(index.scan(folder).value->changed, 0);
         QCOMPARE(index.versions(folder).value->first().versionId, original.versionId);
     }
@@ -227,6 +229,45 @@ private slots:
         version.availability = ContentAvailability::Available;
         QCOMPARE(index.recordAccepted(version).code, QString("REDIRECTED_PATH"));
 #endif
+    }
+
+    void pendingPublicationRecoversAfterRestart() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto root = temp.filePath("shared");
+        const auto profile = temp.filePath("profile");
+        QVERIFY(QDir().mkpath(root));
+        const auto folder = QUuid::createUuid();
+        FileVersion version;
+        version.versionId = QUuid::createUuid();
+        version.folderId = folder;
+        version.relativePath = "recovered.txt";
+        version.size = 9;
+        version.sha256 = QCryptographicHash::hash("recovered", QCryptographicHash::Sha256);
+        version.availability = ContentAvailability::Available;
+        {
+            LocalIndex index(profile);
+            QVERIFY(index.open().ok());
+            QVERIFY(index.bindFolder(folder, root).ok());
+            QVERIFY(index.markPending(version).ok());
+        }
+        {
+            LocalIndex index(profile);
+            QVERIFY(index.open().ok());
+            QVERIFY(index.versions(folder).value->isEmpty());
+            QVERIFY(index.markPending(version).ok());
+        }
+        put(root + "/recovered.txt", "recovered");
+        {
+            LocalIndex index(profile);
+            QVERIFY(index.open().ok());
+            const auto versions = index.versions(folder);
+            QVERIFY(versions.ok());
+            QCOMPARE(versions.value->size(), 1);
+            QCOMPARE(versions.value->first().versionId, version.versionId);
+            QVERIFY(index.recordAccepted(version).ok());
+            QCOMPARE(index.versions(folder).value->size(), 1);
+        }
     }
 };
 

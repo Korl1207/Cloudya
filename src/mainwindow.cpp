@@ -618,6 +618,12 @@ void MainWindow::setSyncStatus(const cloudya::SyncStatus &status) {
   }
   if (!status.relativePath.isEmpty())
     label += tr(" — %1").arg(status.relativePath);
+  if (status.phase == cloudya::SyncPhase::Syncing && status.bytesTotal > 0)
+    label += tr(" (%1/%2 bytes, %3%)")
+                 .arg(status.bytesDone)
+                 .arg(status.bytesTotal)
+                 .arg(int(double(status.bytesDone) * 100.0 /
+                          double(status.bytesTotal)));
   if (!status.errorMessage.isEmpty())
     label += tr(": %1").arg(status.errorMessage);
   status_->setText(label);
