@@ -23,8 +23,10 @@ add_library(cloud_contracts STATIC
     src/storage/local_index.h
     src/security/profile_security.cpp
     src/security/profile_security.h
+    src/sync/index_exchange.cpp
+    src/sync/index_exchange.h
 )
-target_link_libraries(cloud_contracts PUBLIC Qt6::Network Qt6::Sql OpenSSL::Crypto)
+target_link_libraries(cloud_contracts PUBLIC Qt6::Network Qt6::Sql Qt6::Concurrent OpenSSL::Crypto)
 if(WIN32)
     target_link_libraries(cloud_contracts PUBLIC Advapi32)
 endif()
