@@ -1,6 +1,8 @@
 #include "mainwindow.h"
 #include "storage/local_index.h"
 
+#include <QComboBox>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
@@ -9,6 +11,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPalette>
 #include <QPushButton>
 #include <QScrollArea>
@@ -52,7 +55,8 @@ QString windowStyle(bool dark) {
     QLabel#pageTitle { font-size: 25px; font-weight: 750; }
     QLabel#folderTitle { font-size: 21px; font-weight: 700; }
     QLabel#eyebrow { color: %6; font-size: 10px; font-weight: 750; letter-spacing: 1.5px; }
-    QLabel#secondary, QLabel#folderPath, QLabel#listenPortLabel, QLabel#securityNote {
+    QLabel#secondary, QLabel#folderPath, QLabel#listenPortLabel, QLabel#securityNote,
+    QLabel#identityLabel {
       color: %6; font-size: 12px;
     }
     QLabel#syncStatus { font-size: 14px; font-weight: 600; }
@@ -68,6 +72,14 @@ QString windowStyle(bool dark) {
       padding: 10px 12px; selection-background-color: %7;
     }
     QLineEdit#endpointEdit:focus { border: 2px solid %7; padding: 9px 11px; }
+    QComboBox#peerList {
+      background: %10; color: %5; border: 1px solid %4; border-radius: 9px;
+      padding: 9px 12px; min-height: 20px;
+    }
+    QComboBox#peerList QAbstractItemView {
+      background: %3; color: %5; border: 1px solid %4;
+      selection-background-color: %9;
+    }
     QPushButton {
       background: %10; color: %5; border: 1px solid %4; border-radius: 9px;
       padding: 10px 17px; font-weight: 650; min-height: 18px;
@@ -94,10 +106,11 @@ QString windowStyle(bool dark) {
 
 MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
                        QWidget *parent)
-    : QMainWindow(parent), profileDirectory_(std::move(profileDirectory)) {
+    : QMainWindow(parent), profileDirectory_(std::move(profileDirectory)),
+      security_(profileDirectory_), transport_(&security_) {
   setWindowTitle(tr("Cloudya"));
   setMinimumSize(860, 590);
-  resize(1040, 700);
+  resize(1080, 850);
   auto *central = new QWidget(this);
   central->setObjectName("windowSurface");
   central->setStyleSheet(
@@ -182,7 +195,7 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
   auto *peerTitle = new QLabel(tr("Connect a device"), peerCard);
   peerTitle->setObjectName("folderTitle");
   auto *peerDescription = new QLabel(
-      tr("Enter the address shown on another device in your network."),
+      tr("Confirm certificates on both devices, then enter the peer address."),
       peerCard);
   peerDescription->setObjectName("secondary");
   auto *peerEyebrow = new QLabel(tr("LOCAL NETWORK"), peerCard);
@@ -192,13 +205,37 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
   endpoint_->setPlaceholderText(tr("192.168.1.10:4242"));
   connectButton_ = new QPushButton(tr("Connect"), peerCard);
   connectButton_->setObjectName("connectButton");
+  peerList_ = new QComboBox(peerCard);
+  peerList_->setObjectName("peerList");
+  peerList_->setMinimumWidth(210);
+  auto *exportButton = new QPushButton(tr("Share my certificate"), peerCard);
+  exportButton->setObjectName("exportCertificateButton");
+  auto *importButton =
+      new QPushButton(tr("Trust device certificate"), peerCard);
+  importButton->setObjectName("importCertificateButton");
+  grantButton_ = new QPushButton(tr("Allow folder access"), peerCard);
+  grantButton_->setObjectName("grantFolderButton");
+  auto *certificateActions = new QHBoxLayout;
+  certificateActions->setSpacing(10);
+  certificateActions->addWidget(exportButton);
+  certificateActions->addWidget(importButton);
+  certificateActions->addStretch();
+  auto *identityLabel = new QLabel(peerCard);
+  identityLabel->setObjectName("identityLabel");
+  identityLabel->setWordWrap(true);
+  identityLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  auto *trustActions = new QHBoxLayout;
+  trustActions->setSpacing(10);
+  trustActions->addWidget(peerList_, 1);
+  trustActions->addWidget(grantButton_);
   auto *peerActions = new QHBoxLayout;
   peerActions->setSpacing(10);
   peerActions->addWidget(endpoint_, 1);
   peerActions->addWidget(connectButton_);
-  auto *securityNote = new QLabel(tr("TCP connection only. Secure pairing and "
-                                     "file transfer are not available yet."),
-                                  peerCard);
+  auto *securityNote =
+      new QLabel(tr("TLS protects this connection. File transfer "
+                    "will be available after the sync engine is connected."),
+                 peerCard);
   securityNote->setObjectName("securityNote");
   securityNote->setWordWrap(true);
   listenPortLabel_ = new QLabel(peerCard);
@@ -206,6 +243,9 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
   peerLayout->addWidget(peerEyebrow);
   peerLayout->addWidget(peerTitle);
   peerLayout->addWidget(peerDescription);
+  peerLayout->addWidget(identityLabel);
+  peerLayout->addLayout(certificateActions);
+  peerLayout->addLayout(trustActions);
   peerLayout->addSpacing(4);
   peerLayout->addLayout(peerActions);
   peerLayout->addWidget(listenPortLabel_);
@@ -251,35 +291,153 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
           &MainWindow::connectToPeer);
   connect(endpoint_, &QLineEdit::returnPressed, this,
           &MainWindow::connectToPeer);
-  connect(&transport_, &cloudya::network::TcpTransport::sessionConnected, this,
-          [this](const QUuid &id) {
-            if (id == sessionId_)
-              setSyncStatus(
-                  {cloudya::SyncPhase::Pairing,
-                   folderId_,
-                   {},
-                   0,
-                   0,
-                   {},
-                   tr("TCP connected. Secure pairing is not available yet.")});
+  connect(&transport_, &cloudya::network::TlsPeerTransport::peerAuthenticated,
+          this, [this](const QUuid &id) {
+            connectedPeerId_ = id;
+            pendingPeerId_ = {};
+            updateActions();
+            setSyncStatus({cloudya::SyncPhase::Pairing,
+                           folderId_,
+                           {},
+                           0,
+                           0,
+                           {},
+                           tr("Securely connected to trusted device.")});
           });
-  connect(
-      &transport_, &cloudya::network::TcpTransport::sessionClosed, this,
-      [this](const QUuid &id, const cloudya::network::TransportError &error) {
-        if (id != sessionId_)
-          return;
-        sessionId_ = {};
-        updateActions();
-        setSyncStatus({cloudya::SyncPhase::Error,
-                       folderId_,
-                       {},
-                       0,
-                       0,
-                       {},
-                       error.message});
-      });
+  connect(&transport_, &cloudya::network::TlsPeerTransport::peerDisconnected,
+          this, [this](const QUuid &id, const QString &reason) {
+            if (id != connectedPeerId_)
+              return;
+            connectedPeerId_ = {};
+            updateActions();
+            setSyncStatus(
+                {cloudya::SyncPhase::Error, folderId_, {}, 0, 0, {}, reason});
+          });
+  connect(&transport_, &cloudya::network::TlsPeerTransport::connectionFailed,
+          this, [this](const QUuid &id, const QString &reason) {
+            if (id != pendingPeerId_)
+              return;
+            pendingPeerId_ = {};
+            updateActions();
+            setSyncStatus(
+                {cloudya::SyncPhase::Error, folderId_, {}, 0, 0, {}, reason});
+          });
+  connect(&transport_, &cloudya::network::TlsPeerTransport::accessDenied, this,
+          [this](const QUuid &, const QUuid &folder) {
+            setSyncStatus({cloudya::SyncPhase::Error,
+                           folder,
+                           {},
+                           0,
+                           0,
+                           "ACCESS_DENIED",
+                           tr("Device has no access to this folder.")});
+          });
+  connect(exportButton, &QPushButton::clicked, this, [this] {
+    const auto path = QFileDialog::getSaveFileName(
+        this, tr("Share public certificate"), {}, tr("Certificates (*.pem)"));
+    if (path.isEmpty())
+      return;
+    const auto result = security_.exportPublicCertificate(path);
+    if (!result.ok())
+      setSyncStatus({cloudya::SyncPhase::Error,
+                     folderId_,
+                     {},
+                     0,
+                     0,
+                     result.code,
+                     result.message});
+  });
+  connect(importButton, &QPushButton::clicked, this, [this] {
+    const auto path = QFileDialog::getOpenFileName(
+        this, tr("Trust device certificate"), {}, tr("Certificates (*.pem)"));
+    if (path.isEmpty())
+      return;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+      setSyncStatus({cloudya::SyncPhase::Error,
+                     folderId_,
+                     {},
+                     0,
+                     0,
+                     "CERTIFICATE",
+                     file.errorString()});
+      return;
+    }
+    const QByteArray pem = file.readAll();
+    const QSslCertificate cert(pem, QSsl::Pem);
+    const auto id = cloudya::ProfileSecurity::certificateDeviceId(cert);
+    if (!id.ok()) {
+      setSyncStatus({cloudya::SyncPhase::Error,
+                     folderId_,
+                     {},
+                     0,
+                     0,
+                     id.result.code,
+                     id.result.message});
+      return;
+    }
+    const auto fingerprint =
+        cloudya::ProfileSecurity::certificateFingerprint(cert);
+    if (QMessageBox::question(
+            this, tr("Confirm device fingerprint"),
+            tr("Device: %1\nSHA-256: %2\n\nCompare this fingerprint "
+               "with the one shown on the other device. Trust it?")
+                .arg(id.value->toString(QUuid::WithoutBraces), fingerprint)) !=
+        QMessageBox::Yes)
+      return;
+    auto result = security_.trustCertificate(pem, fingerprint);
+    bool replaced = false;
+    if (result.code == "CERTIFICATE_CHANGED" &&
+        QMessageBox::warning(
+            this, tr("Replace trusted certificate"),
+            tr("This device's certificate has changed. Replace the old trust "
+               "record? "
+               "Folder access will be removed and must be granted again."),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No) == QMessageBox::Yes) {
+      result = security_.trustCertificate(pem, fingerprint, true);
+      replaced = result.ok();
+    }
+    if (!result.ok()) {
+      setSyncStatus({cloudya::SyncPhase::Error,
+                     folderId_,
+                     {},
+                     0,
+                     0,
+                     result.code,
+                     result.message});
+      return;
+    }
+    if (replaced)
+      transport_.disconnectFrom(*id.value);
+    transport_.refreshTrust();
+    refreshPeers();
+  });
+  connect(grantButton_, &QPushButton::clicked, this, [this] {
+    const QUuid peer(peerList_->currentData().toString());
+    const auto result = security_.grantFolder(folderId_, peer);
+    setSyncStatus(
+        {result.ok() ? cloudya::SyncPhase::Complete : cloudya::SyncPhase::Error,
+         folderId_,
+         {},
+         0,
+         0,
+         result.code,
+         result.ok() ? tr("Folder access granted to selected device.")
+                     : result.message});
+  });
 
-  const auto listening = transport_.listen(QHostAddress::AnyIPv4, listenPort);
+  const auto securityResult = security_.open();
+  identityLabel->setText(
+      securityResult.ok()
+          ? tr("This device: %1\nSHA-256: %2")
+                .arg(security_.deviceId().toString(QUuid::WithoutBraces),
+                     security_.fingerprint())
+          : tr("Identity error: %1").arg(securityResult.message));
+  if (securityResult.ok())
+    refreshPeers();
+  const auto listening =
+      securityResult.ok() ? transport_.listen(listenPort) : securityResult;
   listenPortLabel_->setText(
       listening.ok()
           ? tr("This device listens on TCP port %1")
@@ -376,8 +534,27 @@ void MainWindow::selectFolder(int row) {
 void MainWindow::updateActions() {
   scanButton_->setEnabled(!folderId_.isNull() && !busy_);
   syncButton_->setEnabled(!folderId_.isNull() && !busy_);
-  connectButton_->setText(sessionId_.isNull() ? tr("Connect")
-                                              : tr("Disconnect"));
+  const bool selectedPeer =
+      !QUuid(peerList_->currentData().toString()).isNull();
+  grantButton_->setEnabled(!folderId_.isNull() && selectedPeer);
+  connectButton_->setText(!connectedPeerId_.isNull() ? tr("Disconnect")
+                          : pendingPeerId_.isNull()  ? tr("Connect")
+                                                     : tr("Connecting…"));
+  connectButton_->setEnabled(pendingPeerId_.isNull() && selectedPeer);
+}
+
+void MainWindow::refreshPeers() {
+  peerList_->clear();
+  const auto peers = security_.trustedPeers();
+  if (!peers.ok())
+    return;
+  if (peers.value->isEmpty())
+    peerList_->addItem(tr("No trusted devices"));
+  for (const auto &peer : *peers.value)
+    peerList_->addItem(peer.deviceId.toString(QUuid::WithoutBraces).left(8) +
+                           "  ·  " + peer.fingerprint.left(12),
+                       peer.deviceId.toString(QUuid::WithoutBraces));
+  updateActions();
 }
 
 void MainWindow::setSyncStatus(const cloudya::SyncStatus &status) {
@@ -511,9 +688,9 @@ void MainWindow::scanFolder(bool forSync) {
 }
 
 void MainWindow::connectToPeer() {
-  if (!sessionId_.isNull()) {
-    const auto old = sessionId_;
-    sessionId_ = {};
+  if (!connectedPeerId_.isNull()) {
+    const auto old = connectedPeerId_;
+    connectedPeerId_ = {};
     transport_.disconnectFrom(old);
     updateActions();
     setSyncStatus({cloudya::SyncPhase::Idle, folderId_});
@@ -537,18 +714,14 @@ void MainWindow::connectToPeer() {
                       "example 192.168.1.10:4242.")});
     return;
   }
-  const auto result = transport_.connectTo(address, port);
+  const QUuid peer(peerList_->currentData().toString());
+  const auto result = transport_.connectTo({peer, address, port});
   if (!result.ok()) {
-    setSyncStatus({cloudya::SyncPhase::Error,
-                   folderId_,
-                   {},
-                   0,
-                   0,
-                   {},
-                   result.error.message});
+    setSyncStatus(
+        {cloudya::SyncPhase::Error, folderId_, {}, 0, 0, {}, result.message});
     return;
   }
-  sessionId_ = result.sessionId;
+  pendingPeerId_ = peer;
   updateActions();
   setSyncStatus(
       {cloudya::SyncPhase::Connecting, folderId_, {}, 0, 0, {}, value});
