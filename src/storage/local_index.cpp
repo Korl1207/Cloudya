@@ -106,7 +106,8 @@ OperationResult LocalIndex::open() {
         "CREATE TABLE IF NOT EXISTS folders(folder_id TEXT PRIMARY KEY, root TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS versions(version_id TEXT PRIMARY KEY,folder_id TEXT NOT NULL,path TEXT NOT NULL,size INTEGER NOT NULL,sha256 BLOB NOT NULL,vector BLOB NOT NULL,available INTEGER NOT NULL)",
         "CREATE INDEX IF NOT EXISTS versions_path ON versions(folder_id,path)",
-        "CREATE TABLE IF NOT EXISTS current_files(folder_id TEXT NOT NULL,path TEXT NOT NULL,version_id TEXT NOT NULL,PRIMARY KEY(folder_id,path))"
+        "CREATE TABLE IF NOT EXISTS current_files(folder_id TEXT NOT NULL,path TEXT NOT NULL,version_id TEXT NOT NULL,PRIMARY KEY(folder_id,path))",
+        "CREATE TABLE IF NOT EXISTS pending_publications(version_id TEXT PRIMARY KEY,folder_id TEXT NOT NULL,path TEXT NOT NULL,size INTEGER NOT NULL,sha256 BLOB NOT NULL,vector BLOB NOT NULL)"
     };
     for (const auto &sql : schema) {
         if (!execute(q, sql)) return failure("DATABASE", q.lastError().text());
@@ -123,6 +124,35 @@ OperationResult LocalIndex::open() {
         if (!insert.exec()) return failure("DATABASE", insert.lastError().text());
     }
     opened_ = true;
+    QSqlQuery pending(db);
+    if (!pending.exec("SELECT version_id,folder_id,path,size,sha256,vector FROM pending_publications"))
+        return failure("DATABASE", pending.lastError().text());
+    while (pending.next()) {
+        FileVersion version;
+        version.versionId = QUuid(pending.value(0).toString());
+        version.folderId = QUuid(pending.value(1).toString());
+        version.relativePath = pending.value(2).toString();
+        version.size = pending.value(3).toULongLong();
+        version.sha256 = pending.value(4).toByteArray();
+        version.vector = parseVector(pending.value(5).toByteArray());
+        version.availability = ContentAvailability::Available;
+        // A crash can happen before or after QSaveFile::commit(). Only a matching
+        // published file is promoted; otherwise the prior indexed version stays.
+        const auto foldersResult = folders();
+        if (!foldersResult.ok()) return foldersResult.result;
+        QString root;
+        for (const auto &folder : *foldersResult.value)
+            if (folder.folderId == version.folderId) root = folder.absoluteRoot;
+        if (!root.isEmpty() && validateRelativePath(version.relativePath).ok()) {
+            const auto target = QDir(root).filePath(version.relativePath);
+            if (QFileInfo::exists(target)) {
+                const auto accepted = recordAccepted(version);
+                if (!accepted.ok() && accepted.code == "DATABASE") return accepted;
+            }
+        }
+        const auto cleared = clearPending(version.versionId);
+        if (!cleared.ok()) return cleared;
+    }
     return {};
 }
 
@@ -313,6 +343,19 @@ OperationResult LocalIndex::recordAccepted(const FileVersion &version) {
     const auto valid = validateRelativePath(version.relativePath);
     if (!valid.ok()) return valid;
     auto db = QSqlDatabase::database(connectionName_);
+    QSqlQuery existing(db);
+    existing.prepare("SELECT folder_id,path,sha256,size,vector FROM versions WHERE version_id=?");
+    existing.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
+    if (!existing.exec()) return failure("DATABASE", existing.lastError().text());
+    const bool alreadyStored = existing.next();
+    if (alreadyStored) {
+        if (existing.value(0).toString() != version.folderId.toString(QUuid::WithoutBraces) ||
+            existing.value(1).toString() != version.relativePath ||
+            existing.value(2).toByteArray() != version.sha256 ||
+            existing.value(3).toULongLong() != version.size ||
+            parseVector(existing.value(4).toByteArray()) != version.vector)
+            return failure("VERSION_MISMATCH", "Version ID already has different content");
+    }
     QSqlQuery folder(db);
     folder.prepare("SELECT root FROM folders WHERE folder_id=?");
     folder.addBindValue(version.folderId.toString(QUuid::WithoutBraces));
@@ -344,10 +387,37 @@ OperationResult LocalIndex::recordAccepted(const FileVersion &version) {
     if (size != version.size || hash.result() != version.sha256)
         return failure("VERSION_MISMATCH", "Accepted file differs from its declared size or SHA-256");
     if (!db.transaction()) return failure("DATABASE", db.lastError().text());
-    auto saved = saveVersion(db, version);
+    OperationResult saved;
+    if (alreadyStored) {
+        QSqlQuery update(db);
+        update.prepare("UPDATE versions SET available=1 WHERE version_id=?");
+        update.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
+        if (!update.exec()) saved = failure("DATABASE", update.lastError().text());
+    } else saved = saveVersion(db, version);
     if (!saved.ok()) { db.rollback(); return saved; }
     if (!db.commit()) return failure("DATABASE", db.lastError().text());
     return {};
+}
+
+OperationResult LocalIndex::markPending(const FileVersion &version) {
+    if (!opened_) return failure("DATABASE", "Index is closed");
+    QSqlQuery q(QSqlDatabase::database(connectionName_));
+    q.prepare("INSERT OR REPLACE INTO pending_publications(version_id,folder_id,path,size,sha256,vector) VALUES(?,?,?,?,?,?)");
+    q.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
+    q.addBindValue(version.folderId.toString(QUuid::WithoutBraces));
+    q.addBindValue(version.relativePath);
+    q.addBindValue(QVariant::fromValue<qulonglong>(version.size));
+    q.addBindValue(version.sha256);
+    q.addBindValue(vectorJson(version.vector));
+    return q.exec() ? OperationResult{} : failure("DATABASE", q.lastError().text());
+}
+
+OperationResult LocalIndex::clearPending(const QUuid &versionId) {
+    if (!opened_) return failure("DATABASE", "Index is closed");
+    QSqlQuery q(QSqlDatabase::database(connectionName_));
+    q.prepare("DELETE FROM pending_publications WHERE version_id=?");
+    q.addBindValue(versionId.toString(QUuid::WithoutBraces));
+    return q.exec() ? OperationResult{} : failure("DATABASE", q.lastError().text());
 }
 
 } // namespace cloudya
