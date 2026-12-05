@@ -85,6 +85,8 @@ private slots:
     QVERIFY(status->text().contains("Connecting"));
     window.setSyncStatus({cloudya::SyncPhase::Syncing});
     QVERIFY(status->text().contains("Syncing"));
+    window.setSyncStatus({cloudya::SyncPhase::Syncing, {}, "large.bin", 65536, 131072});
+    QVERIFY(status->text().contains("50%"));
     window.setSyncStatus({cloudya::SyncPhase::Conflict, {}, "notes.txt"});
     QVERIFY(status->text().contains("Conflict"));
     QVERIFY(status->text().contains("notes.txt"));
