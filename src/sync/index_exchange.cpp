@@ -595,6 +595,7 @@ void IndexExchange::plan() {
     local.addBindValue(candidate.relativePath);
     if (!local.exec()) { fail("DATABASE", local.lastError().text()); return; }
     bool haveBytes = false;
+    bool matchingBytes = false;
     bool dominated = false;
     bool mismatch = false;
     bool concurrent = false;
@@ -610,6 +611,8 @@ void IndexExchange::plan() {
       }
       if (existing.versionId == candidate.versionId && existing.sha256 == candidate.sha256 &&
           existing.availability == ContentAvailability::Available) haveBytes = true;
+      if (existing.sha256 == candidate.sha256 && existing.size == candidate.size &&
+          existing.availability == ContentAvailability::Available) matchingBytes = true;
       if (existing.sha256 != candidate.sha256 &&
           existing.vector == candidate.vector) mismatch = true;
       if (existing.sha256 != candidate.sha256 &&
@@ -621,6 +624,13 @@ void IndexExchange::plan() {
     }
     if (mismatch) {
       fail("VERSION_MISMATCH", candidate.relativePath); return;
+    }
+    if (!haveBytes && matchingBytes) {
+      const auto adopted = index.adoptEqualContent(candidate);
+      if (adopted.ok()) haveBytes = true;
+      else if (adopted.code != "CONTENT_UNAVAILABLE") {
+        fail(adopted.code, adopted.message); return;
+      }
     }
     if (concurrent) {
       emit statusChanged({SyncPhase::Conflict, session_.folderId,
@@ -935,6 +945,7 @@ void IndexExchange::receiveFileEnd(const QJsonObject &object) {
     requestedPath_.clear(); requestedVersion_ = {};
   }
   incoming_.reset(); incomingHash_.reset(); incomingId_ = {};
+  incomingConflict_ = false; incomingArchiveOnly_ = false;
   QTimer::singleShot(0, this, &IndexExchange::sendNextRequest);
 }
 

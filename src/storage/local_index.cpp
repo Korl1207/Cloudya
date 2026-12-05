@@ -390,20 +390,28 @@ ValueResult<QVector<FileVersion>> LocalIndex::versions(const QUuid &folderId) co
     QVector<FileVersion> entries;
     while (q.next()) entries.append(readVersion(q));
     QVector<FileVersion> active;
-    for (const auto &candidate : entries) {
-        bool superseded = false;
-        for (const auto &other : entries) {
-            if (candidate.relativePath != other.relativePath || candidate.versionId == other.versionId) continue;
-            bool greater = false, smaller = false;
-            for (auto it = candidate.vector.cbegin(); it != candidate.vector.cend(); ++it) {
-                if (it.value() > other.vector.value(it.key())) greater = true;
-                if (it.value() < other.vector.value(it.key())) smaller = true;
+    for (int first = 0; first < entries.size();) {
+        int last = first + 1;
+        while (last < entries.size() && entries[last].relativePath == entries[first].relativePath)
+            ++last;
+        for (int i = first; i < last; ++i) {
+            const auto &candidate = entries[i];
+            bool superseded = false;
+            for (int j = first; j < last; ++j) {
+                const auto &other = entries[j];
+                if (candidate.versionId == other.versionId) continue;
+                bool greater = false, smaller = false;
+                for (auto it = candidate.vector.cbegin(); it != candidate.vector.cend(); ++it) {
+                    if (it.value() > other.vector.value(it.key())) greater = true;
+                    if (it.value() < other.vector.value(it.key())) smaller = true;
+                }
+                for (auto it = other.vector.cbegin(); it != other.vector.cend(); ++it)
+                    if (it.value() > candidate.vector.value(it.key())) smaller = true;
+                if (smaller && !greater) { superseded = true; break; }
             }
-            for (auto it = other.vector.cbegin(); it != other.vector.cend(); ++it)
-                if (it.value() > candidate.vector.value(it.key())) smaller = true;
-            if (smaller && !greater) { superseded = true; break; }
+            if (!superseded) active.append(candidate);
         }
-        if (!superseded) active.append(candidate);
+        first = last;
     }
     result.value = active;
     return result;
@@ -493,6 +501,39 @@ OperationResult LocalIndex::mergeKnownVersion(const FileVersion &version) {
     return mergeContentVectors(db, version);
 }
 
+OperationResult LocalIndex::adoptEqualContent(const FileVersion &version) {
+    if (!opened_ || !validateRelativePath(version.relativePath).ok() ||
+        version.sha256.size() != 32 || version.versionId.isNull())
+        return failure("VERSION", "Invalid matching version");
+    auto db = QSqlDatabase::database(connectionName_);
+    QSqlQuery existing(db);
+    existing.prepare("SELECT 1 FROM versions WHERE version_id=?");
+    existing.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
+    if (!existing.exec()) return failure("DATABASE", existing.lastError().text());
+    if (existing.next()) return mergeKnownVersion(version);
+    QSqlQuery matching(db);
+    matching.prepare("SELECT version_id,folder_id,path,size,sha256,vector,available FROM versions "
+                     "WHERE folder_id=? AND path=? AND sha256=? AND size=? AND available=1");
+    matching.addBindValue(version.folderId.toString(QUuid::WithoutBraces));
+    matching.addBindValue(version.relativePath);
+    matching.addBindValue(version.sha256);
+    matching.addBindValue(QVariant::fromValue<qulonglong>(version.size));
+    if (!matching.exec()) return failure("DATABASE", matching.lastError().text());
+    while (matching.next()) {
+        const auto local = readVersion(matching);
+        const auto source = contentPath(local);
+        if (!verifyFile(source, local).ok()) continue;
+        const auto archive = archivedPath(version);
+        const auto copied = QFileInfo::exists(archive)
+            ? verifyFile(archive, version) : copyAtomically(source, archive);
+        if (!copied.ok()) return copied;
+        FileVersion available = version;
+        available.availability = ContentAvailability::Available;
+        return recordArchived(available);
+    }
+    return failure("CONTENT_UNAVAILABLE", "No matching local content");
+}
+
 OperationResult LocalIndex::resolveConflict(const QUuid &folderId, const QString &path,
                                              const QUuid &chosenVersion) {
     if (!opened_ || !validateRelativePath(path).ok()) return failure("INVALID_PATH", path);
@@ -520,8 +561,6 @@ OperationResult LocalIndex::resolveConflict(const QUuid &folderId, const QString
     FileVersion resolved = chosen;
     resolved.versionId = QUuid::createUuid();
     resolved.vector = merged;
-    auto pending = markPending(resolved);
-    if (!pending.ok()) return pending;
     checked = archiveCurrent(folderId, path);
     if (!checked.ok()) return checked;
     QSqlQuery folder(QSqlDatabase::database(connectionName_));
@@ -531,9 +570,11 @@ OperationResult LocalIndex::resolveConflict(const QUuid &folderId, const QString
     const auto target = QDir(folder.value(0).toString()).filePath(path);
     if (!safeComponents(folder.value(0).toString(), path))
         return failure("REDIRECTED_PATH", "Target contains redirected component");
+    auto pending = markPending(resolved);
+    if (!pending.ok()) return pending;
     if (source != target) {
         checked = copyAtomically(source, target);
-        if (!checked.ok()) return checked;
+        if (!checked.ok()) { clearPending(resolved.versionId); return checked; }
     }
     checked = recordAccepted(resolved);
     return checked.ok() ? clearPending(resolved.versionId) : checked;

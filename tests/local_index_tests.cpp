@@ -308,6 +308,15 @@ private slots:
         versions = index.versions(folder);
         for (const auto &version : *versions.value)
             QCOMPARE(version.vector.value(remote), quint64(4));
+        auto third = first;
+        third.versionId = QUuid::createUuid();
+        third.vector.clear();
+        third.vector.insert(QUuid::createUuid(), 2);
+        QVERIFY(index.adoptEqualContent(third).ok());
+        QFile archived(index.contentPath(third));
+        QVERIFY(archived.open(QIODevice::ReadOnly));
+        QCOMPARE(archived.readAll(), QByteArray("same bytes"));
+        QCOMPARE(index.versions(folder).value->size(), 3);
     }
 };
 

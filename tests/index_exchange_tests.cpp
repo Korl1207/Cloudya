@@ -50,7 +50,7 @@ private slots:
     QVERIFY(bTransport.listen(0).ok());
     IndexExchange a(aProfile, &aSecurity, &aTransport);
     IndexExchange b(bProfile, &bSecurity, &bTransport);
-    int aFinished = 0, bFinished = 0, bPlans = 0, aRequests = 0;
+    int aFinished = 0, bFinished = 0, bPlans = 0, aRequests = 0, bRequests = 0;
     int aComplete = 0, bComplete = 0;
     int aConflictDone = 0, bConflictDone = 0;
     QObject::connect(&a, &IndexExchange::statusChanged, &a,
@@ -74,6 +74,9 @@ private slots:
     QObject::connect(&a, &IndexExchange::fileRequested, &a,
                      [&](const QUuid &, const QUuid &, const QString &path,
                          const QUuid &) { QVERIFY(path == "note.txt" || path == "large.bin"); ++aRequests; });
+    QObject::connect(&b, &IndexExchange::fileRequested, &b,
+                     [&](const QUuid &, const QUuid &, const QString &,
+                         const QUuid &) { ++bRequests; });
     QObject::connect(&b, &IndexExchange::invitationReceived, &b,
                      [&](const QUuid &peer, const QUuid &id, const QString &) {
                        QCOMPARE(peer, aSecurity.deviceId());
@@ -107,10 +110,12 @@ private slots:
     QFile received(QDir(bRoot).filePath("note.txt"));
     QVERIFY(received.open(QIODevice::ReadOnly));
     QCOMPARE(received.readAll(), QByteArray("hello"));
+    received.close();
     QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(QDir(bRoot).filePath("large.bin")), 5000);
     QFile largeReceived(QDir(bRoot).filePath("large.bin"));
     QVERIFY(largeReceived.open(QIODevice::ReadOnly));
     QCOMPARE(largeReceived.readAll(), large);
+    largeReceived.close();
     const auto versions = aIndex.versions(folder);
     QVERIFY(versions.ok());
     QCOMPARE(versions.value->size(), 2);
@@ -240,9 +245,40 @@ private slots:
       return aIds.size() >= 1 && aIds == bIds;
     }(), 10000);
     const int beforeRepeat = bFinished;
+    const int beforeRepeatA = aComplete;
+    const int beforeRepeatB = bComplete;
     QVERIFY(b.start(folder, aSecurity.deviceId()).ok());
     QTRY_VERIFY_WITH_TIMEOUT(bFinished > beforeRepeat, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(aComplete > beforeRepeatA && bComplete > beforeRepeatB, 5000);
     QCOMPARE(bPlans, 0);
+
+    // Independent edits with identical bytes merge metadata without file transfer.
+    const QByteArray identical("independent but identical");
+    for (const auto &root : {aRoot, bRoot}) {
+      QFile edit(QDir(root).filePath("large.bin"));
+      QVERIFY(edit.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      QCOMPARE(edit.write(identical), qint64(identical.size()));
+    }
+    const int beforeSameA = aFinished;
+    const int beforeSameB = bFinished;
+    const int beforeRequestsA = aRequests;
+    const int beforeRequestsB = bRequests;
+    QVERIFY(a.start(folder, bSecurity.deviceId()).ok());
+    QTRY_VERIFY_WITH_TIMEOUT(aFinished > beforeSameA && bFinished > beforeSameB, 5000);
+    QCOMPARE(aRequests, beforeRequestsA);
+    QCOMPARE(bRequests, beforeRequestsB);
+    const auto sameA = aIndex.versions(folder);
+    const auto sameB = bIndex.versions(folder);
+    QVERIFY(sameA.ok()); QVERIFY(sameB.ok());
+    QVector<FileVersion> aActive, bActive;
+    for (const auto &v : *sameA.value) if (v.relativePath == "large.bin") aActive.append(v);
+    for (const auto &v : *sameB.value) if (v.relativePath == "large.bin") bActive.append(v);
+    QCOMPARE(aActive.size(), 2);
+    QCOMPARE(bActive.size(), 2);
+    for (int i = 0; i < 2; ++i) {
+      QCOMPARE(aActive.at(i).versionId, bActive.at(i).versionId);
+      QCOMPARE(aActive.at(i).vector, bActive.at(i).vector);
+    }
   }
 };
 

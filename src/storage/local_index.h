@@ -51,6 +51,7 @@ public:
     OperationResult archiveCurrent(const QUuid &folderId, const QString &path);
     OperationResult recordArchived(const FileVersion &version);
     OperationResult mergeKnownVersion(const FileVersion &version);
+    OperationResult adoptEqualContent(const FileVersion &version);
     OperationResult resolveConflict(const QUuid &folderId, const QString &path,
                                     const QUuid &chosenVersion);
     OperationResult markPending(const FileVersion &version);
