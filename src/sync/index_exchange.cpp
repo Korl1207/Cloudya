@@ -716,7 +716,15 @@ void IndexExchange::receiveRequest(const QJsonObject &object) {
   LocalIndex index(profileDirectory_);
   const auto opened = index.open();
   if (!opened.ok()) { transferError(opened.code, opened.message, path); return; }
-  const auto name = index.contentPath(outgoingVersion_);
+  auto name = index.contentPath(outgoingVersion_);
+  const auto primary = QDir(rootFor(session_.folderId)).filePath(path);
+  if (name == primary) {
+    const auto archived = index.archiveCurrent(session_.folderId, path);
+    if (!archived.ok()) {
+      transferError(archived.code, archived.message, path); return;
+    }
+    name = index.archivedPath(outgoingVersion_);
+  }
   if (!safeTarget(rootFor(session_.folderId), path) ||
       digest(name) != outgoingVersion_.sha256) {
     transferError("CONTENT_UNAVAILABLE", "Source changed since index scan", path);

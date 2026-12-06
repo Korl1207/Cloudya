@@ -2,6 +2,7 @@
 #include "storage/local_index.h"
 
 #include <QDir>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -119,6 +120,12 @@ private slots:
     const auto versions = aIndex.versions(folder);
     QVERIFY(versions.ok());
     QCOMPARE(versions.value->size(), 2);
+    for (const auto &version : *versions.value) {
+      QFile snapshot(aIndex.archivedPath(version));
+      QVERIFY(snapshot.open(QIODevice::ReadOnly));
+      QCOMPARE(QCryptographicHash::hash(snapshot.readAll(), QCryptographicHash::Sha256),
+               version.sha256);
+    }
     const auto receivedVersions = bIndex.versions(folder);
     QVERIFY(receivedVersions.ok());
     QCOMPARE(receivedVersions.value->size(), 2);
