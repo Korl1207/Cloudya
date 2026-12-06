@@ -159,8 +159,8 @@ private slots:
                  QCryptographicHash::hash(reverseContent,
                                           QCryptographicHash::Sha256);
     }(), 5000);
-    QCOMPARE(aFinished, 3);
-    QCOMPARE(bFinished, 3);
+    QTRY_COMPARE_WITH_TIMEOUT(aFinished, 3, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(bFinished, 3, 5000);
 
     const QByteArray updated(4 * 1024 * 1024, 'y');
     QVERIFY(largeSource.open(QIODevice::WriteOnly | QIODevice::Truncate));
