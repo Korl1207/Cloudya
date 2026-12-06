@@ -110,12 +110,19 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(QDir(bRoot).filePath("note.txt")), 5000);
     QFile received(QDir(bRoot).filePath("note.txt"));
     QVERIFY(received.open(QIODevice::ReadOnly));
-    QCOMPARE(received.readAll(), QByteArray("hello"));
+    const auto receivedNote = received.readAll();
+    QCOMPARE(receivedNote, QByteArray("hello"));
+    QCOMPARE(QCryptographicHash::hash(receivedNote, QCryptographicHash::Sha256),
+             QCryptographicHash::hash(QByteArray("hello"),
+                                      QCryptographicHash::Sha256));
     received.close();
     QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(QDir(bRoot).filePath("large.bin")), 5000);
     QFile largeReceived(QDir(bRoot).filePath("large.bin"));
     QVERIFY(largeReceived.open(QIODevice::ReadOnly));
-    QCOMPARE(largeReceived.readAll(), large);
+    const auto receivedLarge = largeReceived.readAll();
+    QCOMPARE(receivedLarge, large);
+    QCOMPARE(QCryptographicHash::hash(receivedLarge, QCryptographicHash::Sha256),
+             QCryptographicHash::hash(large, QCryptographicHash::Sha256));
     largeReceived.close();
     const auto versions = aIndex.versions(folder);
     QVERIFY(versions.ok());
@@ -136,6 +143,24 @@ private slots:
     QTRY_COMPARE_WITH_TIMEOUT(bFinished, 2, 5000);
     QCOMPARE(bPlans, 0);
     QCOMPARE(aRequests, 2);
+
+    const QByteArray reverseContent = "created on B and synchronized to A";
+    QFile reverseSource(QDir(bRoot).filePath("from-b.txt"));
+    QVERIFY(reverseSource.open(QIODevice::WriteOnly));
+    QCOMPARE(reverseSource.write(reverseContent), qint64(reverseContent.size()));
+    reverseSource.close();
+    QVERIFY(b.start(folder, aSecurity.deviceId()).ok());
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+      QFile receivedOnA(QDir(aRoot).filePath("from-b.txt"));
+      if (!receivedOnA.open(QIODevice::ReadOnly)) return false;
+      const auto bytes = receivedOnA.readAll();
+      return bytes == reverseContent &&
+             QCryptographicHash::hash(bytes, QCryptographicHash::Sha256) ==
+                 QCryptographicHash::hash(reverseContent,
+                                          QCryptographicHash::Sha256);
+    }(), 5000);
+    QCOMPARE(aFinished, 3);
+    QCOMPARE(bFinished, 3);
 
     const QByteArray updated(4 * 1024 * 1024, 'y');
     QVERIFY(largeSource.open(QIODevice::WriteOnly | QIODevice::Truncate));
