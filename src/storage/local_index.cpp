@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QSet>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -25,6 +26,17 @@ bool redirected(const QFileInfo &info) {
            || info.isJunction()
 #endif
         ;
+}
+
+bool safeComponents(const QString &root, const QString &path) {
+    const QFileInfo base(root);
+    if (!base.isDir() || redirected(base) || base.canonicalFilePath() != root) return false;
+    QString current = root;
+    for (const auto &part : path.split('/')) {
+        current = QDir(current).filePath(part);
+        if (redirected(QFileInfo(current))) return false;
+    }
+    return true;
 }
 
 QByteArray vectorJson(const QHash<QUuid, quint64> &vector) {
@@ -54,7 +66,7 @@ FileVersion readVersion(const QSqlQuery &q) {
     return v;
 }
 
-OperationResult saveVersion(QSqlDatabase &db, const FileVersion &v) {
+OperationResult saveVersion(QSqlDatabase &db, const FileVersion &v, bool primary = true) {
     QSqlQuery q(db);
     q.prepare("INSERT INTO versions(version_id,folder_id,path,size,sha256,vector,available) "
               "VALUES(?,?,?,?,?,?,?)");
@@ -66,6 +78,7 @@ OperationResult saveVersion(QSqlDatabase &db, const FileVersion &v) {
     q.addBindValue(vectorJson(v.vector));
     q.addBindValue(v.availability == ContentAvailability::Available ? 1 : 0);
     if (!q.exec()) return failure("DATABASE", q.lastError().text());
+    if (!primary) return {};
     QSqlQuery current(db);
     current.prepare("INSERT INTO current_files(folder_id,path,version_id) VALUES(?,?,?) "
                     "ON CONFLICT(folder_id,path) DO UPDATE SET version_id=excluded.version_id");
@@ -74,6 +87,60 @@ OperationResult saveVersion(QSqlDatabase &db, const FileVersion &v) {
     current.addBindValue(v.versionId.toString(QUuid::WithoutBraces));
     if (!current.exec()) return failure("DATABASE", current.lastError().text());
     return {};
+}
+
+OperationResult verifyFile(const QString &name, const FileVersion &version) {
+    QFile file(name);
+    if (!file.open(QIODevice::ReadOnly)) return failure("CONTENT_UNAVAILABLE", file.errorString());
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    quint64 size = 0;
+    while (!file.atEnd()) {
+        const auto block = file.read(1024 * 1024);
+        if (block.isEmpty() && file.error() != QFileDevice::NoError)
+            return failure("CONTENT_UNAVAILABLE", file.errorString());
+        size += quint64(block.size());
+        hash.addData(block);
+    }
+    return size == version.size && hash.result() == version.sha256
+        ? OperationResult{} : failure("VERSION_MISMATCH", "Stored bytes differ from version");
+}
+
+OperationResult copyAtomically(const QString &source, const QString &target) {
+    QFile input(source);
+    if (!input.open(QIODevice::ReadOnly)) return failure("CONTENT_UNAVAILABLE", input.errorString());
+    if (!QDir().mkpath(QFileInfo(target).absolutePath()))
+        return failure("WRITE_FAILED", "Cannot create version directory");
+    QSaveFile output(target);
+    if (!output.open(QIODevice::WriteOnly)) return failure("WRITE_FAILED", output.errorString());
+    while (!input.atEnd()) {
+        const auto block = input.read(1024 * 1024);
+        if (block.isEmpty() && input.error() != QFileDevice::NoError)
+            return failure("CONTENT_UNAVAILABLE", input.errorString());
+        if (output.write(block) != block.size()) return failure("WRITE_FAILED", output.errorString());
+    }
+    return output.commit() ? OperationResult{} : failure("WRITE_FAILED", output.errorString());
+}
+
+OperationResult mergeContentVectors(QSqlDatabase &db, const FileVersion &version) {
+    QHash<QUuid, quint64> merged = version.vector;
+    QSqlQuery q(db);
+    q.prepare("SELECT vector FROM versions WHERE folder_id=? AND path=? AND sha256=?");
+    q.addBindValue(version.folderId.toString(QUuid::WithoutBraces));
+    q.addBindValue(version.relativePath);
+    q.addBindValue(version.sha256);
+    if (!q.exec()) return failure("DATABASE", q.lastError().text());
+    while (q.next()) {
+        const auto vector = parseVector(q.value(0).toByteArray());
+        for (auto it = vector.cbegin(); it != vector.cend(); ++it)
+            merged[it.key()] = qMax(merged.value(it.key()), it.value());
+    }
+    QSqlQuery update(db);
+    update.prepare("UPDATE versions SET vector=? WHERE folder_id=? AND path=? AND sha256=?");
+    update.addBindValue(vectorJson(merged));
+    update.addBindValue(version.folderId.toString(QUuid::WithoutBraces));
+    update.addBindValue(version.relativePath);
+    update.addBindValue(version.sha256);
+    return update.exec() ? OperationResult{} : failure("DATABASE", update.lastError().text());
 }
 } // namespace
 
@@ -317,13 +384,200 @@ ValueResult<QVector<FileVersion>> LocalIndex::versions(const QUuid &folderId) co
     ValueResult<QVector<FileVersion>> result;
     if (!opened_) { result.result = failure("DATABASE", "Index is closed"); return result; }
     QSqlQuery q(QSqlDatabase::database(connectionName_));
-    q.prepare("SELECT v.version_id,v.folder_id,v.path,v.size,v.sha256,v.vector,v.available FROM current_files c JOIN versions v ON v.version_id=c.version_id WHERE c.folder_id=? ORDER BY c.path");
+    q.prepare("SELECT version_id,folder_id,path,size,sha256,vector,available FROM versions WHERE folder_id=? ORDER BY path,version_id");
     q.addBindValue(folderId.toString(QUuid::WithoutBraces));
     if (!q.exec()) { result.result = failure("DATABASE", q.lastError().text()); return result; }
     QVector<FileVersion> entries;
     while (q.next()) entries.append(readVersion(q));
-    result.value = entries;
+    QVector<FileVersion> active;
+    for (int first = 0; first < entries.size();) {
+        int last = first + 1;
+        while (last < entries.size() && entries[last].relativePath == entries[first].relativePath)
+            ++last;
+        for (int i = first; i < last; ++i) {
+            const auto &candidate = entries[i];
+            bool superseded = false;
+            for (int j = first; j < last; ++j) {
+                const auto &other = entries[j];
+                if (candidate.versionId == other.versionId) continue;
+                bool greater = false, smaller = false;
+                for (auto it = candidate.vector.cbegin(); it != candidate.vector.cend(); ++it) {
+                    if (it.value() > other.vector.value(it.key())) greater = true;
+                    if (it.value() < other.vector.value(it.key())) smaller = true;
+                }
+                for (auto it = other.vector.cbegin(); it != other.vector.cend(); ++it)
+                    if (it.value() > candidate.vector.value(it.key())) smaller = true;
+                if (smaller && !greater) { superseded = true; break; }
+            }
+            if (!superseded) active.append(candidate);
+        }
+        first = last;
+    }
+    result.value = active;
     return result;
+}
+
+QString LocalIndex::archivedPath(const FileVersion &version) const {
+    return QDir(profileDirectory_).filePath("conflicts/" +
+        version.folderId.toString(QUuid::WithoutBraces) + "/" +
+        version.versionId.toString(QUuid::WithoutBraces));
+}
+
+QString LocalIndex::contentPath(const FileVersion &version) const {
+    if (!opened_) return {};
+    QSqlQuery q(QSqlDatabase::database(connectionName_));
+    q.prepare("SELECT f.root FROM current_files c JOIN folders f ON f.folder_id=c.folder_id "
+              "WHERE c.folder_id=? AND c.path=? AND c.version_id=?");
+    q.addBindValue(version.folderId.toString(QUuid::WithoutBraces));
+    q.addBindValue(version.relativePath);
+    q.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
+    if (q.exec() && q.next()) return QDir(q.value(0).toString()).filePath(version.relativePath);
+    return archivedPath(version);
+}
+
+OperationResult LocalIndex::archiveCurrent(const QUuid &folderId, const QString &path) {
+    if (!opened_) return failure("DATABASE", "Index is closed");
+    if (!validateRelativePath(path).ok()) return failure("INVALID_PATH", path);
+    QSqlQuery q(QSqlDatabase::database(connectionName_));
+    q.prepare("SELECT v.version_id,v.folder_id,v.path,v.size,v.sha256,v.vector,v.available "
+              "FROM current_files c JOIN versions v ON v.version_id=c.version_id "
+              "WHERE c.folder_id=? AND c.path=?");
+    q.addBindValue(folderId.toString(QUuid::WithoutBraces));
+    q.addBindValue(path);
+    if (!q.exec()) return failure("DATABASE", q.lastError().text());
+    if (!q.next()) return {};
+    const auto version = readVersion(q);
+    const auto source = contentPath(version);
+    QSqlQuery folder(QSqlDatabase::database(connectionName_));
+    folder.prepare("SELECT root FROM folders WHERE folder_id=?");
+    folder.addBindValue(folderId.toString(QUuid::WithoutBraces));
+    if (!folder.exec() || !folder.next() || !safeComponents(folder.value(0).toString(), path))
+        return failure("REDIRECTED_PATH", "Current path is unavailable or redirected");
+    const auto archive = archivedPath(version);
+    const auto valid = verifyFile(source, version);
+    if (!valid.ok()) return valid;
+    if (QFileInfo::exists(archive)) return verifyFile(archive, version);
+    return copyAtomically(source, archive);
+}
+
+OperationResult LocalIndex::recordArchived(const FileVersion &version) {
+    if (!opened_ || version.versionId.isNull() || version.folderId.isNull() ||
+        version.sha256.size() != 32 || !validateRelativePath(version.relativePath).ok())
+        return failure("VERSION", "Invalid archived version");
+    const auto checked = verifyFile(archivedPath(version), version);
+    if (!checked.ok()) return checked;
+    auto db = QSqlDatabase::database(connectionName_);
+    QSqlQuery q(db);
+    q.prepare("SELECT folder_id,path,size,sha256 FROM versions WHERE version_id=?");
+    q.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
+    if (!q.exec()) return failure("DATABASE", q.lastError().text());
+    if (q.next()) {
+        if (q.value(0).toString() != version.folderId.toString(QUuid::WithoutBraces) ||
+            q.value(1).toString() != version.relativePath ||
+            q.value(2).toULongLong() != version.size || q.value(3).toByteArray() != version.sha256)
+            return failure("VERSION_MISMATCH", "Version ID already has different content");
+        QSqlQuery available(db);
+        available.prepare("UPDATE versions SET available=1 WHERE version_id=?");
+        available.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
+        if (!available.exec()) return failure("DATABASE", available.lastError().text());
+        return mergeContentVectors(db, version);
+    }
+    const auto saved = saveVersion(db, version, false);
+    return saved.ok() ? mergeContentVectors(db, version) : saved;
+}
+
+OperationResult LocalIndex::mergeKnownVersion(const FileVersion &version) {
+    if (!opened_) return failure("DATABASE", "Index is closed");
+    auto db = QSqlDatabase::database(connectionName_);
+    QSqlQuery q(db);
+    q.prepare("SELECT folder_id,path,size,sha256 FROM versions WHERE version_id=?");
+    q.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
+    if (!q.exec()) return failure("DATABASE", q.lastError().text());
+    if (!q.next()) return failure("VERSION", "Version ID is unknown");
+    if (q.value(0).toString() != version.folderId.toString(QUuid::WithoutBraces) ||
+        q.value(1).toString() != version.relativePath ||
+        q.value(2).toULongLong() != version.size || q.value(3).toByteArray() != version.sha256)
+        return failure("VERSION_MISMATCH", "Version ID already has different content");
+    return mergeContentVectors(db, version);
+}
+
+OperationResult LocalIndex::adoptEqualContent(const FileVersion &version) {
+    if (!opened_ || !validateRelativePath(version.relativePath).ok() ||
+        version.sha256.size() != 32 || version.versionId.isNull())
+        return failure("VERSION", "Invalid matching version");
+    auto db = QSqlDatabase::database(connectionName_);
+    QSqlQuery existing(db);
+    existing.prepare("SELECT 1 FROM versions WHERE version_id=?");
+    existing.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
+    if (!existing.exec()) return failure("DATABASE", existing.lastError().text());
+    if (existing.next()) return mergeKnownVersion(version);
+    QSqlQuery matching(db);
+    matching.prepare("SELECT version_id,folder_id,path,size,sha256,vector,available FROM versions "
+                     "WHERE folder_id=? AND path=? AND sha256=? AND size=? AND available=1");
+    matching.addBindValue(version.folderId.toString(QUuid::WithoutBraces));
+    matching.addBindValue(version.relativePath);
+    matching.addBindValue(version.sha256);
+    matching.addBindValue(QVariant::fromValue<qulonglong>(version.size));
+    if (!matching.exec()) return failure("DATABASE", matching.lastError().text());
+    while (matching.next()) {
+        const auto local = readVersion(matching);
+        const auto source = contentPath(local);
+        if (!verifyFile(source, local).ok()) continue;
+        const auto archive = archivedPath(version);
+        const auto copied = QFileInfo::exists(archive)
+            ? verifyFile(archive, version) : copyAtomically(source, archive);
+        if (!copied.ok()) return copied;
+        FileVersion available = version;
+        available.availability = ContentAvailability::Available;
+        return recordArchived(available);
+    }
+    return failure("CONTENT_UNAVAILABLE", "No matching local content");
+}
+
+OperationResult LocalIndex::resolveConflict(const QUuid &folderId, const QString &path,
+                                             const QUuid &chosenVersion) {
+    if (!opened_ || !validateRelativePath(path).ok()) return failure("INVALID_PATH", path);
+    const auto all = versions(folderId);
+    if (!all.ok()) return all.result;
+    QVector<FileVersion> choices;
+    FileVersion chosen;
+    QSet<QByteArray> distinctHashes;
+    for (const auto &version : *all.value) {
+        if (version.relativePath != path) continue;
+        choices.append(version);
+        distinctHashes.insert(version.sha256);
+        if (version.versionId == chosenVersion) chosen = version;
+    }
+    if (distinctHashes.size() < 2 || chosen.versionId.isNull())
+        return failure("CONFLICT", "No active conflict or chosen version is missing");
+    const auto source = contentPath(chosen);
+    auto checked = verifyFile(source, chosen);
+    if (!checked.ok()) return checked;
+    QHash<QUuid, quint64> merged;
+    for (const auto &version : choices)
+        for (auto it = version.vector.cbegin(); it != version.vector.cend(); ++it)
+            merged[it.key()] = qMax(merged.value(it.key()), it.value());
+    merged[deviceId_] = merged.value(deviceId_) + 1;
+    FileVersion resolved = chosen;
+    resolved.versionId = QUuid::createUuid();
+    resolved.vector = merged;
+    checked = archiveCurrent(folderId, path);
+    if (!checked.ok()) return checked;
+    QSqlQuery folder(QSqlDatabase::database(connectionName_));
+    folder.prepare("SELECT root FROM folders WHERE folder_id=?");
+    folder.addBindValue(folderId.toString(QUuid::WithoutBraces));
+    if (!folder.exec() || !folder.next()) return failure("FOLDER", "Folder is not bound");
+    const auto target = QDir(folder.value(0).toString()).filePath(path);
+    if (!safeComponents(folder.value(0).toString(), path))
+        return failure("REDIRECTED_PATH", "Target contains redirected component");
+    auto pending = markPending(resolved);
+    if (!pending.ok()) return pending;
+    if (source != target) {
+        checked = copyAtomically(source, target);
+        if (!checked.ok()) { clearPending(resolved.versionId); return checked; }
+    }
+    checked = recordAccepted(resolved);
+    return checked.ok() ? clearPending(resolved.versionId) : checked;
 }
 
 ValueResult<SyncPreparation> LocalIndex::prepareForSync(const QUuid &folderId) {
@@ -352,8 +606,7 @@ OperationResult LocalIndex::recordAccepted(const FileVersion &version) {
         if (existing.value(0).toString() != version.folderId.toString(QUuid::WithoutBraces) ||
             existing.value(1).toString() != version.relativePath ||
             existing.value(2).toByteArray() != version.sha256 ||
-            existing.value(3).toULongLong() != version.size ||
-            parseVector(existing.value(4).toByteArray()) != version.vector)
+            existing.value(3).toULongLong() != version.size)
             return failure("VERSION_MISMATCH", "Version ID already has different content");
     }
     QSqlQuery folder(db);
@@ -394,6 +647,7 @@ OperationResult LocalIndex::recordAccepted(const FileVersion &version) {
         update.addBindValue(version.versionId.toString(QUuid::WithoutBraces));
         if (!update.exec()) saved = failure("DATABASE", update.lastError().text());
     } else saved = saveVersion(db, version);
+    if (saved.ok()) saved = mergeContentVectors(db, version);
     if (!saved.ok()) { db.rollback(); return saved; }
     if (!db.commit()) return failure("DATABASE", db.lastError().text());
     return {};

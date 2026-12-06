@@ -2,6 +2,7 @@
 #include "storage/local_index.h"
 
 #include <QDir>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -50,19 +51,22 @@ private slots:
     QVERIFY(bTransport.listen(0).ok());
     IndexExchange a(aProfile, &aSecurity, &aTransport);
     IndexExchange b(bProfile, &bSecurity, &bTransport);
-    int aFinished = 0, bFinished = 0, bPlans = 0, aRequests = 0;
+    int aFinished = 0, bFinished = 0, bPlans = 0, aRequests = 0, bRequests = 0;
     int aComplete = 0, bComplete = 0;
+    int aConflictDone = 0, bConflictDone = 0;
     QObject::connect(&a, &IndexExchange::statusChanged, &a,
                      [&](const SyncStatus &status) {
                        if (status.phase == SyncPhase::Complete) ++aComplete;
+                       if (status.phase == SyncPhase::Conflict && status.relativePath.isEmpty()) ++aConflictDone;
                      });
     QObject::connect(&b, &IndexExchange::statusChanged, &b,
                      [&](const SyncStatus &status) {
                        if (status.phase == SyncPhase::Complete) ++bComplete;
+                       if (status.phase == SyncPhase::Conflict && status.relativePath.isEmpty()) ++bConflictDone;
                      });
     QObject::connect(&a, &IndexExchange::exchangeFinished, &a,
                      [&](const QUuid &, const QUuid &, int count) {
-                       QCOMPARE(count, 0); ++aFinished;
+                       Q_UNUSED(count); ++aFinished;
                      });
     QObject::connect(&b, &IndexExchange::exchangeFinished, &b,
                      [&](const QUuid &, const QUuid &, int count) {
@@ -71,6 +75,9 @@ private slots:
     QObject::connect(&a, &IndexExchange::fileRequested, &a,
                      [&](const QUuid &, const QUuid &, const QString &path,
                          const QUuid &) { QVERIFY(path == "note.txt" || path == "large.bin"); ++aRequests; });
+    QObject::connect(&b, &IndexExchange::fileRequested, &b,
+                     [&](const QUuid &, const QUuid &, const QString &,
+                         const QUuid &) { ++bRequests; });
     QObject::connect(&b, &IndexExchange::invitationReceived, &b,
                      [&](const QUuid &peer, const QUuid &id, const QString &) {
                        QCOMPARE(peer, aSecurity.deviceId());
@@ -104,13 +111,21 @@ private slots:
     QFile received(QDir(bRoot).filePath("note.txt"));
     QVERIFY(received.open(QIODevice::ReadOnly));
     QCOMPARE(received.readAll(), QByteArray("hello"));
+    received.close();
     QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(QDir(bRoot).filePath("large.bin")), 5000);
     QFile largeReceived(QDir(bRoot).filePath("large.bin"));
     QVERIFY(largeReceived.open(QIODevice::ReadOnly));
     QCOMPARE(largeReceived.readAll(), large);
+    largeReceived.close();
     const auto versions = aIndex.versions(folder);
     QVERIFY(versions.ok());
     QCOMPARE(versions.value->size(), 2);
+    for (const auto &version : *versions.value) {
+      QFile snapshot(aIndex.archivedPath(version));
+      QVERIFY(snapshot.open(QIODevice::ReadOnly));
+      QCOMPARE(QCryptographicHash::hash(snapshot.readAll(), QCryptographicHash::Sha256),
+               version.sha256);
+    }
     const auto receivedVersions = bIndex.versions(folder);
     QVERIFY(receivedVersions.ok());
     QCOMPARE(receivedVersions.value->size(), 2);
@@ -178,6 +193,99 @@ private slots:
       QFile target(QDir(bRoot).filePath("large.bin"));
       return target.open(QIODevice::ReadOnly) && target.readAll() == "local edit";
     }(), 5000);
+
+    // Both devices now edit the same baseline independently while disconnected.
+    QVERIFY(a.start(folder, bSecurity.deviceId()).ok());
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+      const auto left = aIndex.versions(folder);
+      const auto right = bIndex.versions(folder);
+      if (!left.ok() || !right.ok()) return false;
+      int leftCount = 0;
+      int rightCount = 0;
+      for (const auto &v : *left.value) if (v.relativePath == "large.bin") ++leftCount;
+      for (const auto &v : *right.value) if (v.relativePath == "large.bin") ++rightCount;
+      return leftCount == 2 && rightCount == 2;
+    }(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(aConflictDone > 0 && bConflictDone > 0, 5000);
+    const auto left = aIndex.versions(folder);
+    const auto right = bIndex.versions(folder);
+    QVERIFY(left.ok()); QVERIFY(right.ok());
+    QVector<FileVersion> leftConflict, rightConflict;
+    for (const auto &v : *left.value) if (v.relativePath == "large.bin") leftConflict.append(v);
+    for (const auto &v : *right.value) if (v.relativePath == "large.bin") rightConflict.append(v);
+    QCOMPARE(leftConflict.size(), 2);
+    QCOMPARE(rightConflict.size(), 2);
+    QCOMPARE(leftConflict.at(0).versionId, rightConflict.at(0).versionId);
+    QCOMPARE(leftConflict.at(1).versionId, rightConflict.at(1).versionId);
+    for (const auto &version : leftConflict) {
+      QFile aCopy(aIndex.contentPath(version));
+      QFile bCopy(bIndex.contentPath(version));
+      QVERIFY(aCopy.open(QIODevice::ReadOnly));
+      QVERIFY(bCopy.open(QIODevice::ReadOnly));
+      QCOMPARE(aCopy.readAll(), bCopy.readAll());
+    }
+    const auto chosen = leftConflict.at(0);
+    QVERIFY(a.resolveConflict(folder, "large.bin", chosen.versionId).ok());
+    QVERIFY(a.start(folder, bSecurity.deviceId()).ok());
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+      QFile aFile(QDir(aRoot).filePath("large.bin"));
+      QFile bFile(QDir(bRoot).filePath("large.bin"));
+      return aFile.open(QIODevice::ReadOnly) && bFile.open(QIODevice::ReadOnly) &&
+             aFile.readAll() == bFile.readAll();
+    }(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+      const auto aVersions = aIndex.versions(folder);
+      const auto bVersions = bIndex.versions(folder);
+      if (!aVersions.ok() || !bVersions.ok()) return false;
+      QVector<QUuid> aIds;
+      QVector<QUuid> bIds;
+      for (const auto &v : *aVersions.value) {
+        if (v.relativePath != "large.bin") continue;
+        if (v.sha256 != chosen.sha256) return false;
+        aIds.append(v.versionId);
+      }
+      for (const auto &v : *bVersions.value) {
+        if (v.relativePath != "large.bin") continue;
+        if (v.sha256 != chosen.sha256) return false;
+        bIds.append(v.versionId);
+      }
+      return aIds.size() >= 1 && aIds == bIds;
+    }(), 10000);
+    const int beforeRepeat = bFinished;
+    const int beforeRepeatA = aComplete;
+    const int beforeRepeatB = bComplete;
+    QVERIFY(b.start(folder, aSecurity.deviceId()).ok());
+    QTRY_VERIFY_WITH_TIMEOUT(bFinished > beforeRepeat, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(aComplete > beforeRepeatA && bComplete > beforeRepeatB, 5000);
+    QCOMPARE(bPlans, 0);
+
+    // Independent edits with identical bytes merge metadata without file transfer.
+    const QByteArray identical("independent but identical");
+    for (const auto &root : {aRoot, bRoot}) {
+      QFile edit(QDir(root).filePath("large.bin"));
+      QVERIFY(edit.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      QCOMPARE(edit.write(identical), qint64(identical.size()));
+    }
+    const int beforeSameA = aFinished;
+    const int beforeSameB = bFinished;
+    const int beforeRequestsA = aRequests;
+    const int beforeRequestsB = bRequests;
+    QVERIFY(a.start(folder, bSecurity.deviceId()).ok());
+    QTRY_VERIFY_WITH_TIMEOUT(aFinished > beforeSameA && bFinished > beforeSameB, 5000);
+    QCOMPARE(aRequests, beforeRequestsA);
+    QCOMPARE(bRequests, beforeRequestsB);
+    const auto sameA = aIndex.versions(folder);
+    const auto sameB = bIndex.versions(folder);
+    QVERIFY(sameA.ok()); QVERIFY(sameB.ok());
+    QVector<FileVersion> aActive, bActive;
+    for (const auto &v : *sameA.value) if (v.relativePath == "large.bin") aActive.append(v);
+    for (const auto &v : *sameB.value) if (v.relativePath == "large.bin") bActive.append(v);
+    QCOMPARE(aActive.size(), 2);
+    QCOMPARE(bActive.size(), 2);
+    for (int i = 0; i < 2; ++i) {
+      QCOMPARE(aActive.at(i).versionId, bActive.at(i).versionId);
+      QCOMPARE(aActive.at(i).vector, bActive.at(i).vector);
+    }
   }
 };
 

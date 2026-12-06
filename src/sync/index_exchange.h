@@ -77,6 +77,7 @@ private:
   void transferError(const QString &code, const QString &message,
                      const QString &path, const QUuid &transferId = {});
   void finishIfReady();
+  int conflictCount() const;
   void fail(const QString &code, const QString &message);
   void clear();
   QString rootFor(const QUuid &folderId) const;
@@ -101,6 +102,8 @@ private:
   QUuid rejectedId_;
   quint64 incomingOffset_ = 0;
   QByteArray targetBaseline_;
+  bool incomingConflict_ = false;
+  bool incomingArchiveOnly_ = false;
   QString requestedPath_;
   QUuid requestedVersion_;
   int failedCount_ = 0;

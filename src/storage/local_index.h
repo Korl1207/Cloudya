@@ -45,6 +45,15 @@ public:
     ValueResult<QVector<FileVersion>> versions(const QUuid &folderId) const;
     // Receiver calls this only after atomically publishing and verifying bytes.
     OperationResult recordAccepted(const FileVersion &version);
+    // Conflicting bytes live in the profile, outside the shared folder scan.
+    QString archivedPath(const FileVersion &version) const;
+    QString contentPath(const FileVersion &version) const;
+    OperationResult archiveCurrent(const QUuid &folderId, const QString &path);
+    OperationResult recordArchived(const FileVersion &version);
+    OperationResult mergeKnownVersion(const FileVersion &version);
+    OperationResult adoptEqualContent(const FileVersion &version);
+    OperationResult resolveConflict(const QUuid &folderId, const QString &path,
+                                    const QUuid &chosenVersion);
     OperationResult markPending(const FileVersion &version);
     OperationResult clearPending(const QUuid &versionId);
     static OperationResult validateRelativePath(const QString &path);
