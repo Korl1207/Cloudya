@@ -17,6 +17,8 @@ add_library(cloud_contracts STATIC
     src/network/tcp_transport.h
     src/network/tls_peer_transport.cpp
     src/network/tls_peer_transport.h
+    src/network/device_discovery.cpp
+    src/network/device_discovery.h
     src/core/types.h
     src/core/contracts.h
     src/storage/local_index.cpp
@@ -65,4 +67,7 @@ if(BUILD_TESTING)
     add_executable(index_exchange_tests tests/index_exchange_tests.cpp)
     target_link_libraries(index_exchange_tests PRIVATE cloud_contracts Qt6::Test)
     add_test(NAME index_exchange_tests COMMAND index_exchange_tests)
+    add_executable(device_discovery_tests tests/device_discovery_tests.cpp)
+    target_link_libraries(device_discovery_tests PRIVATE cloud_contracts Qt6::Test)
+    add_test(NAME device_discovery_tests COMMAND device_discovery_tests)
 endif()

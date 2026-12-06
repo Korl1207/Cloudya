@@ -116,6 +116,7 @@ OperationResult TlsPeerTransport::connectTo(const PeerEndpoint &endpoint) {
   if (peers_.contains(endpoint.deviceId))
     return failure("CONNECTED", "Device is already connected");
   auto *socket = new QSslSocket(this);
+  socket->setProperty("cloudya-outgoing", true);
   socket->setSslConfiguration(configuration());
   socket->setPeerVerifyMode(QSslSocket::VerifyPeer);
   socket->setPeerVerifyName(endpoint.deviceId.toString(QUuid::WithoutBraces));
@@ -274,6 +275,8 @@ void TlsPeerTransport::consume(Session *session) {
         session->authenticated = true;
         auto *socket = session->socket;
         emit peerAuthenticated(session->peerId);
+        if (sessions_.contains(socket) && socket->property("cloudya-outgoing").toBool())
+          emit peerConnectionInitiated(session->peerId);
         if (!sessions_.contains(socket))
           return;
         continue;

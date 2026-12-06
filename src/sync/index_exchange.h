@@ -33,6 +33,8 @@ public:
   bool isAccepted(const QUuid &folderId, const QUuid &peerId);
 
 signals:
+  void exchangeStarted(const QUuid &peerId, const QUuid &folderId);
+  void exchangeEnded(const QUuid &peerId, const QUuid &folderId);
   void invitationReceived(const QUuid &peerId, const QUuid &folderId,
                           const QString &displayName);
   // A transfer engine may consume this only after both IndexEnd messages.

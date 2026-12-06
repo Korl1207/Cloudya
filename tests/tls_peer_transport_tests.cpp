@@ -29,6 +29,8 @@ private slots:
     TlsPeerTransport server(&a), client(&b);
     QSignalSpy serverAuth(&server, &PeerTransport::peerAuthenticated);
     QSignalSpy clientAuth(&client, &PeerTransport::peerAuthenticated);
+    QSignalSpy clientInitiated(&client, &TlsPeerTransport::peerConnectionInitiated);
+    QSignalSpy serverInitiated(&server, &TlsPeerTransport::peerConnectionInitiated);
     QSignalSpy denied(&server, &TlsPeerTransport::accessDenied);
     QSignalSpy received(&server, &PeerTransport::frameReceived);
     QVERIFY(server.listen(0).ok());
@@ -38,6 +40,8 @@ private slots:
                 .ok());
     QTRY_COMPARE_WITH_TIMEOUT(serverAuth.size(), 1, 3000);
     QTRY_COMPARE_WITH_TIMEOUT(clientAuth.size(), 1, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(clientInitiated.size(), 1, 3000);
+    QCOMPARE(serverInitiated.size(), 0);
     QCOMPARE(serverAuth.first().first().toUuid(), b.deviceId());
     const auto folder = QUuid::createUuid();
     const auto root = temp.filePath("shared");

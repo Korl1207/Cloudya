@@ -14,6 +14,7 @@ int main(int argc, char *argv[]) {
                     "directory"});
   parser.addOption({"listen-port", "Incoming TCP port (0 selects a free port)",
                     "port", "0"});
+  parser.addOption({"disable-discovery", "Disable UDP LAN discovery"});
   parser.process(app);
   bool portOk = false;
   const auto listenPort = parser.value("listen-port").toUShort(&portOk);
@@ -26,7 +27,7 @@ int main(int argc, char *argv[]) {
                            : QStandardPaths::writableLocation(
                                  QStandardPaths::AppLocalDataLocation);
 
-  MainWindow window(profile, listenPort);
+  MainWindow window(profile, listenPort, nullptr, !parser.isSet("disable-discovery"));
 
   window.show();
 
