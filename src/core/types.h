@@ -60,4 +60,5 @@ struct SyncStatus {
 
 } // namespace cloudya
 
+Q_DECLARE_METATYPE(cloudya::PeerEndpoint)
 Q_DECLARE_METATYPE(cloudya::SyncStatus)

@@ -42,6 +42,7 @@ public:
   void disconnectFrom(const QUuid &peerId) override;
 
 signals:
+  void peerConnectionInitiated(const QUuid &peerId);
   void connectionFailed(const QUuid &peerId, const QString &reason);
   void accessDenied(const QUuid &peerId, const QUuid &folderId);
 
