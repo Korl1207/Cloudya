@@ -124,14 +124,15 @@ private slots:
                 .trustCertificate(peerSecurity.certificate().toPem(),
                                   peerSecurity.fingerprint())
                 .ok());
-    MainWindow peer(temp.filePath("peer"));
+    MainWindow peer(temp.filePath("peer"), 0, nullptr, false);
     auto *listenLabel = peer.findChild<QLabel *>("listenPortLabel");
     QVERIFY(listenLabel);
+    QVERIFY(listenLabel->text().contains("discovery disabled"));
     bool portOk = false;
     const auto port = listenLabel->text().section(' ', -1).toUShort(&portOk);
     QVERIFY(portOk);
     QVERIFY(port > 0);
-    MainWindow window(temp.filePath("profile"));
+    MainWindow window(temp.filePath("profile"), 0, nullptr, false);
     auto *status = window.findChild<QLabel *>("syncStatus");
     auto *endpoint = window.findChild<QLineEdit *>("endpointEdit");
     auto *button = window.findChild<QPushButton *>("connectButton");
@@ -148,6 +149,7 @@ private slots:
     QCOMPARE(button->text(), QString("Connect"));
     QCOMPARE(status->text(), QString("Ready"));
   }
+
 };
 
 QTEST_MAIN(MainWindowTests)

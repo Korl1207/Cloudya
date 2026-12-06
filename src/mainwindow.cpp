@@ -16,6 +16,7 @@
 #include <QPalette>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -106,10 +107,12 @@ QString windowStyle(bool dark) {
 } // namespace
 
 MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
-                       QWidget *parent)
+                       QWidget *parent, bool discoveryEnabled)
     : QMainWindow(parent), profileDirectory_(std::move(profileDirectory)),
+      discoveryEnabled_(discoveryEnabled),
       security_(profileDirectory_), transport_(&security_),
       exchange_(profileDirectory_, &security_, &transport_, this) {
+  autoAttemptClock_.start();
   setWindowTitle(tr("Cloudya"));
   setMinimumSize(860, 590);
   resize(1080, 850);
@@ -292,7 +295,14 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
   connect(syncButton_, &QPushButton::clicked, this, &MainWindow::syncFolder);
   connect(resolveButton_, &QPushButton::clicked, this, &MainWindow::resolveConflicts);
   connect(&exchange_, &cloudya::IndexExchange::statusChanged, this,
-          &MainWindow::setSyncStatus);
+          [this](const cloudya::SyncStatus &status) {
+            setSyncStatus(status);
+          });
+  connect(&exchange_, &cloudya::IndexExchange::exchangeEnded, this,
+          [this](const QUuid &peer, const QUuid &folder) {
+            if (peer == automaticSyncPeer_ && folder == automaticSyncFolder_)
+              automaticSyncBusy_ = false;
+          });
   connect(&exchange_, &cloudya::IndexExchange::invitationReceived, this,
           [this](const QUuid &peer, const QUuid &folder, const QString &name) {
             if (QMessageBox::question(this, tr("Folder invitation"),
@@ -322,14 +332,63 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
             setSyncStatus({cloudya::SyncPhase::Syncing, folder, {}, 0, 0, {},
                            tr("Exchanging folder indexes…")});
           });
+  connect(&exchange_, &cloudya::IndexExchange::exchangeStarted, this,
+          [this](const QUuid &peer, const QUuid &folder) {
+            if (!discoveredPeers_.contains(peer)) return;
+            automaticSyncPeer_ = peer;
+            automaticSyncFolder_ = folder;
+            automaticSyncBusy_ = true;
+          });
   connect(connectButton_, &QPushButton::clicked, this,
           &MainWindow::connectToPeer);
   connect(endpoint_, &QLineEdit::returnPressed, this,
           &MainWindow::connectToPeer);
+  connect(peerList_, &QComboBox::currentIndexChanged, this, [this] {
+    const QUuid peer(peerList_->currentData().toString());
+    if (discoveredPeers_.contains(peer)) {
+      const auto endpoint = discoveredPeers_.value(peer);
+      endpoint_->setText(endpoint.address.toString() + ":" + QString::number(endpoint.port));
+    }
+  });
+  connect(&discovery_, &cloudya::network::DeviceDiscovery::peerFound, this,
+          [this](const cloudya::PeerEndpoint &endpoint) {
+            discoveredPeers_.insert(endpoint.deviceId, endpoint);
+            refreshPeers();
+            tryAutoConnect(endpoint);
+          });
+  connect(&discovery_, &cloudya::network::DeviceDiscovery::peerLost, this,
+          [this](const QUuid &peer) {
+            const auto previous = discoveredPeers_.value(peer);
+            discoveredPeers_.remove(peer);
+            nextAutoAttemptMs_.remove(peer);
+            suppressedAutoPeers_.remove(peer);
+            if (QUuid(peerList_->currentData().toString()) == peer &&
+                endpoint_->text() == previous.address.toString() + ":" +
+                                         QString::number(previous.port))
+              endpoint_->clear();
+            refreshPeers();
+          });
+  connect(&discovery_, &cloudya::network::DeviceDiscovery::discoveryError, this,
+          [this](const QString &message) {
+            listenPortLabel_->setText(tr("LAN discovery warning: %1").arg(message));
+          });
+  automaticSyncTimer_.setInterval(30000);
+  connect(&automaticSyncTimer_, &QTimer::timeout, this, [this] {
+    if (!automaticSyncPeer_.isNull() && !automaticSyncBusy_ &&
+        automaticSyncPeer_ == connectedPeerId_)
+      syncAcceptedFolder(automaticSyncPeer_);
+  });
+  autoConnectRetryTimer_.setInterval(2000);
+  connect(&autoConnectRetryTimer_, &QTimer::timeout, this, [this] {
+    const auto peers = discovery_.peers();
+    for (auto it = peers.cbegin(); it != peers.cend(); ++it)
+      tryAutoConnect(it.value());
+  });
   connect(&transport_, &cloudya::network::TlsPeerTransport::peerAuthenticated,
           this, [this](const QUuid &id) {
             connectedPeerId_ = id;
             pendingPeerId_ = {};
+            autoConnectingPeer_ = {};
             updateActions();
             setSyncStatus({cloudya::SyncPhase::Pairing,
                            folderId_,
@@ -339,11 +398,24 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
                            {},
                            tr("Securely connected to trusted device.")});
           });
+  connect(&transport_, &cloudya::network::TlsPeerTransport::peerConnectionInitiated,
+          this, [this](const QUuid &id) {
+            if (discoveredPeers_.contains(id)) {
+              autoSyncConnectedPeer(id);
+            }
+          });
   connect(&transport_, &cloudya::network::TlsPeerTransport::peerDisconnected,
           this, [this](const QUuid &id, const QString &reason) {
             if (id != connectedPeerId_)
               return;
             connectedPeerId_ = {};
+            if (id == automaticSyncPeer_) {
+              automaticSyncPeer_ = {};
+              automaticSyncFolder_ = {};
+              automaticSyncBusy_ = false;
+              automaticSyncTimer_.stop();
+            }
+            if (id == autoConnectingPeer_) autoConnectingPeer_ = {};
             updateActions();
             setSyncStatus(
                 {cloudya::SyncPhase::Error, folderId_, {}, 0, 0, {}, reason});
@@ -353,12 +425,15 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
             if (id != pendingPeerId_)
               return;
             pendingPeerId_ = {};
+            if (id == autoConnectingPeer_) autoConnectingPeer_ = {};
             updateActions();
             setSyncStatus(
                 {cloudya::SyncPhase::Error, folderId_, {}, 0, 0, {}, reason});
           });
   connect(&transport_, &cloudya::network::TlsPeerTransport::accessDenied, this,
-          [this](const QUuid &, const QUuid &folder) {
+          [this](const QUuid &peer, const QUuid &folder) {
+            if (peer == automaticSyncPeer_ && folder == automaticSyncFolder_)
+              automaticSyncBusy_ = false;
             setSyncStatus({cloudya::SyncPhase::Error,
                            folder,
                            {},
@@ -473,11 +548,23 @@ MainWindow::MainWindow(QString profileDirectory, quint16 listenPort,
     refreshPeers();
   const auto listening =
       securityResult.ok() ? transport_.listen(listenPort) : securityResult;
-  listenPortLabel_->setText(
-      listening.ok()
-          ? tr("This device listens on TCP port %1")
-                .arg(transport_.listeningPort())
-          : tr("Cannot listen for connections: %1").arg(listening.message));
+  if (!listening.ok()) {
+    listenPortLabel_->setText(tr("Cannot listen for connections: %1").arg(listening.message));
+  } else if (discoveryEnabled_) {
+    const auto discoveryResult = discovery_.start(security_.deviceId(), transport_.listeningPort());
+    listenPortLabel_->setText(discoveryResult.ok()
+        ? tr("LAN discovery on UDP 4243 · listening on TCP %1").arg(transport_.listeningPort())
+        : tr("LAN discovery unavailable: %1 · listening on TCP %2")
+              .arg(discoveryResult.message)
+              .arg(transport_.listeningPort()));
+    if (discoveryResult.ok()) {
+      automaticSyncTimer_.start();
+      autoConnectRetryTimer_.start();
+    }
+  } else {
+    listenPortLabel_->setText(tr("LAN discovery disabled · listening on TCP %1")
+                                  .arg(transport_.listeningPort()));
+  }
 
   cloudya::LocalIndex index(profileDirectory_);
   const auto opened = index.open();
@@ -580,16 +667,30 @@ void MainWindow::updateActions() {
 }
 
 void MainWindow::refreshPeers() {
+  const QSignalBlocker blocker(peerList_);
+  const auto currentPeer = peerList_->currentData().toString();
   peerList_->clear();
   const auto peers = security_.trustedPeers();
   if (!peers.ok())
     return;
   if (peers.value->isEmpty())
     peerList_->addItem(tr("No trusted devices"));
-  for (const auto &peer : *peers.value)
-    peerList_->addItem(peer.deviceId.toString(QUuid::WithoutBraces).left(8) +
-                           "  ·  " + peer.fingerprint.left(12),
-                       peer.deviceId.toString(QUuid::WithoutBraces));
+  for (const auto &peer : *peers.value) {
+    QString label = peer.deviceId.toString(QUuid::WithoutBraces).left(8) +
+                    "  ·  " + peer.fingerprint.left(12);
+    if (discoveredPeers_.contains(peer.deviceId)) {
+      const auto endpoint = discoveredPeers_.value(peer.deviceId);
+      label += tr("  ·  online at %1:%2").arg(endpoint.address.toString()).arg(endpoint.port);
+    }
+    peerList_->addItem(label, peer.deviceId.toString(QUuid::WithoutBraces));
+    if (currentPeer == peer.deviceId.toString(QUuid::WithoutBraces))
+      peerList_->setCurrentIndex(peerList_->count() - 1);
+  }
+  const QUuid selected(peerList_->currentData().toString());
+  if (discoveredPeers_.contains(selected)) {
+    const auto endpoint = discoveredPeers_.value(selected);
+    endpoint_->setText(endpoint.address.toString() + ":" + QString::number(endpoint.port));
+  }
   updateActions();
 }
 
@@ -732,7 +833,12 @@ void MainWindow::scanFolder(bool forSync) {
 void MainWindow::connectToPeer() {
   if (!connectedPeerId_.isNull()) {
     const auto old = connectedPeerId_;
+    suppressedAutoPeers_.insert(old);
     connectedPeerId_ = {};
+    automaticSyncPeer_ = {};
+    automaticSyncFolder_ = {};
+    automaticSyncBusy_ = false;
+    automaticSyncTimer_.stop();
     transport_.disconnectFrom(old);
     updateActions();
     setSyncStatus({cloudya::SyncPhase::Idle, folderId_});
@@ -781,6 +887,63 @@ void MainWindow::syncFolder() {
   if (!result.ok())
     setSyncStatus({cloudya::SyncPhase::Error, folderId_, {}, 0, 0,
                    result.code, result.message});
+}
+
+void MainWindow::tryAutoConnect(const cloudya::PeerEndpoint &endpoint) {
+  if (endpoint.deviceId.isNull() || suppressedAutoPeers_.contains(endpoint.deviceId) ||
+      !connectedPeerId_.isNull() || !pendingPeerId_.isNull() ||
+      security_.deviceId().toString(QUuid::WithoutBraces) >=
+          endpoint.deviceId.toString(QUuid::WithoutBraces)) return;
+  const auto now = autoAttemptClock_.elapsed();
+  if (nextAutoAttemptMs_.value(endpoint.deviceId, 0) > now) return;
+  const auto trusted = security_.trustedPeers();
+  if (!trusted.ok()) return;
+  bool isTrusted = false;
+  for (const auto &peer : *trusted.value)
+    if (peer.deviceId == endpoint.deviceId) isTrusted = true;
+  if (!isTrusted) return;
+  bool hasAcceptedFolder = false;
+  for (const auto &folder : folders_)
+    if (exchange_.isAccepted(folder.folderId, endpoint.deviceId) &&
+        security_.hasFolderAccess(folder.folderId, endpoint.deviceId))
+      hasAcceptedFolder = true;
+  if (!hasAcceptedFolder) return;
+  nextAutoAttemptMs_.insert(endpoint.deviceId, now + 8000);
+  const auto result = transport_.connectTo(endpoint);
+  if (!result.ok()) return;
+  pendingPeerId_ = endpoint.deviceId;
+  autoConnectingPeer_ = endpoint.deviceId;
+  updateActions();
+  setSyncStatus({cloudya::SyncPhase::Connecting, folderId_, {}, 0, 0, {},
+                 tr("Connecting to trusted device at %1:%2")
+                     .arg(endpoint.address.toString()).arg(endpoint.port)});
+}
+
+void MainWindow::autoSyncConnectedPeer(const QUuid &peerId) {
+  automaticSyncPeer_ = peerId;
+  automaticSyncFolder_ = {};
+  automaticSyncBusy_ = false;
+  for (const auto &folder : folders_) {
+    if (exchange_.isAccepted(folder.folderId, peerId) &&
+        security_.hasFolderAccess(folder.folderId, peerId)) {
+      automaticSyncFolder_ = folder.folderId;
+      break;
+    }
+  }
+  if (automaticSyncFolder_.isNull()) return;
+  syncAcceptedFolder(peerId);
+}
+
+void MainWindow::syncAcceptedFolder(const QUuid &peerId) {
+  if (peerId.isNull() || peerId != connectedPeerId_ ||
+      automaticSyncBusy_ || automaticSyncFolder_.isNull()) return;
+  automaticSyncBusy_ = true;
+  const auto result = exchange_.start(automaticSyncFolder_, peerId);
+  if (!result.ok()) {
+    automaticSyncBusy_ = false;
+    setSyncStatus({cloudya::SyncPhase::Error, automaticSyncFolder_, {}, 0, 0,
+                   result.code, result.message});
+  }
 }
 
 void MainWindow::resolveConflicts() {

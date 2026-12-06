@@ -305,6 +305,7 @@ OperationResult IndexExchange::begin(const QUuid &folderId,
   session_.folderId = folderId;
   session_.active = true;
   session_.scanning = true;
+  emit exchangeStarted(peerId, folderId);
   emit statusChanged({SyncPhase::Syncing, folderId, {}, 0, 0, {},
                       "Scanning local folder"});
   scanAndSnapshot();
@@ -1004,6 +1005,7 @@ void IndexExchange::finishIfReady() {
                       conflicts ? QString("%1 unresolved file conflicts").arg(conflicts)
                                 : partial ? QString("%1 file transfers failed").arg(failedCount_ + remoteFailedCount_)
                                           : "Folder synchronized"});
+  emit exchangeEnded(session_.peerId, session_.folderId);
 }
 
 int IndexExchange::conflictCount() const {
@@ -1024,6 +1026,7 @@ void IndexExchange::fail(const QString &code, const QString &message) {
   const auto folder = session_.folderId;
   const auto peer = session_.peerId;
   emit statusChanged({SyncPhase::Error, folder, {}, 0, 0, code, message});
+  if (!peer.isNull() && !folder.isNull()) emit exchangeEnded(peer, folder);
   clear();
   if (!peer.isNull()) transport_->disconnectFrom(peer);
 }
