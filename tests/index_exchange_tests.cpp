@@ -21,8 +21,13 @@ private slots:
     const auto bProfile = temp.filePath("b-profile");
     const auto aRoot = temp.filePath("a-root");
     const auto bRoot = temp.filePath("b-root");
+    const auto nonemptyRoot = temp.filePath("nonempty-root");
     QVERIFY(QDir().mkpath(aRoot));
     QVERIFY(QDir().mkpath(bRoot));
+    QVERIFY(QDir().mkpath(nonemptyRoot));
+    QFile existingFile(QDir(nonemptyRoot).filePath("existing.txt"));
+    QVERIFY(existingFile.open(QIODevice::WriteOnly));
+    existingFile.close();
     QFile source(QDir(aRoot).filePath("note.txt"));
     QVERIFY(source.open(QIODevice::WriteOnly));
     QCOMPARE(source.write("hello"), qint64(5));
@@ -54,10 +59,12 @@ private slots:
     int aFinished = 0, bFinished = 0, bPlans = 0, aRequests = 0, bRequests = 0;
     int aComplete = 0, bComplete = 0;
     int aConflictDone = 0, bConflictDone = 0;
+    int aRejected = 0, bInvitations = 0;
     QObject::connect(&a, &IndexExchange::statusChanged, &a,
                      [&](const SyncStatus &status) {
                        if (status.phase == SyncPhase::Complete) ++aComplete;
                        if (status.phase == SyncPhase::Conflict && status.relativePath.isEmpty()) ++aConflictDone;
+                       if (status.errorCode == "FOLDER_REJECTED") ++aRejected;
                      });
     QObject::connect(&b, &IndexExchange::statusChanged, &b,
                      [&](const SyncStatus &status) {
@@ -82,6 +89,12 @@ private slots:
                      [&](const QUuid &peer, const QUuid &id, const QString &) {
                        QCOMPARE(peer, aSecurity.deviceId());
                        QCOMPARE(id, folder);
+                       if (++bInvitations == 1) {
+                         const auto invalid = b.accept(id, peer, nonemptyRoot);
+                         QVERIFY(!invalid.ok());
+                         QCOMPARE(invalid.code, QString("FOLDER"));
+                         return;
+                       }
                        QVERIFY(b.accept(id, peer, bRoot).ok());
                      });
 
@@ -97,6 +110,8 @@ private slots:
          .toJson(QJsonDocument::Compact)}).ok());
     QTRY_COMPARE_WITH_TIMEOUT(denied.size(), 1, 5000);
     QCOMPARE(beforeAcceptance.size(), 0);
+    QVERIFY(a.invite(folder, bSecurity.deviceId()).ok());
+    QTRY_COMPARE_WITH_TIMEOUT(aRejected, 1, 5000);
     QVERIFY(a.invite(folder, bSecurity.deviceId()).ok());
     QTRY_COMPARE_WITH_TIMEOUT(aFinished, 1, 5000);
     QTRY_COMPARE_WITH_TIMEOUT(bFinished, 1, 5000);
@@ -141,6 +156,8 @@ private slots:
     QVERIFY(b.start(folder, aSecurity.deviceId()).ok());
     QTRY_COMPARE_WITH_TIMEOUT(aFinished, 2, 5000);
     QTRY_COMPARE_WITH_TIMEOUT(bFinished, 2, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(aComplete, 2, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(bComplete, 2, 5000);
     QCOMPARE(bPlans, 0);
     QCOMPARE(aRequests, 2);
 
@@ -161,6 +178,8 @@ private slots:
     }(), 5000);
     QTRY_COMPARE_WITH_TIMEOUT(aFinished, 3, 5000);
     QTRY_COMPARE_WITH_TIMEOUT(bFinished, 3, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(aComplete, 3, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(bComplete, 3, 5000);
 
     const QByteArray updated(4 * 1024 * 1024, 'y');
     QVERIFY(largeSource.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -191,7 +210,8 @@ private slots:
       return file.open(QIODevice::ReadOnly) && file.size() == updated.size() &&
              file.readAll() == updated;
     }(), 10000);
-    QTRY_VERIFY_WITH_TIMEOUT(aComplete >= 3 && bComplete >= 3, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(aComplete, 4, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(bComplete, 4, 5000);
     const QByteArray newer(4 * 1024 * 1024, 'z');
     QVERIFY(largeSource.open(QIODevice::WriteOnly | QIODevice::Truncate));
     QCOMPARE(largeSource.write(newer), qint64(newer.size()));

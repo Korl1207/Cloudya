@@ -241,8 +241,11 @@ OperationResult IndexExchange::accept(const QUuid &folderId, const QUuid &peerId
   const QFileInfo info(emptyRoot);
   if (!info.isDir() || info.isSymLink() ||
       !QDir(info.absoluteFilePath()).entryList(QDir::AllEntries | QDir::Hidden |
-        QDir::System | QDir::NoDotAndDotDot).isEmpty())
-    return error("FOLDER", "Choose an empty real directory");
+        QDir::System | QDir::NoDotAndDotDot).isEmpty()) {
+    const QString reason = "Choose an empty real directory";
+    reject(folderId, peerId, reason);
+    return error("FOLDER", reason);
+  }
   LocalIndex index(profileDirectory_);
   auto result = index.open();
   if (result.ok()) result = index.bindFolder(folderId, emptyRoot);
